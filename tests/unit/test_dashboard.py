@@ -274,3 +274,12 @@ def test_dashboard_performance_excludes_acceptance_context(monkeypatch) -> None:
     result = dashboard.performance_summary()
     assert result["trade_count"] == 1
     assert result["realized_pnl"] == 0
+
+
+def test_immutable_plan_freshness_is_recomputed(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    monkeypatch.setattr(dashboard, "market_open", lambda: True)
+    plan = {"timestamp": "2020-01-01T10:00:00+00:00", "status": "BREAKOUT_ONAYI", "stale": False}
+    result = dashboard._persisted_plans([{"symbol": "ASELS", "trade_plan_snapshot": plan}])
+    assert result["ASELS"]["stale"] is True
+    assert result["ASELS"]["market_closed"] is False
+    assert plan["stale"] is False

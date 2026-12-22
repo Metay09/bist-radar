@@ -475,3 +475,27 @@ describe("dashboard UX", () => {
     expect(screen.queryByText("İşlem Uygun Değil")).not.toBeInTheDocument();
   });
 });
+
+describe("tracking data integrity", () => {
+  it("separates pending paper orders from audited signal plans and hides an empty invalid section", async () => {
+    localStorage.setItem("bist-radar-tour-seen", "1");
+    vi.stubGlobal("fetch", vi.fn((url: string) => Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve(
+        url.includes("/signals/tracking") ? {
+          session_date: "2026-08-13", groups: [{key: "active", count: 1, rows: [{
+            ...candidate, symbol: "THYAO", signal_id: "active1", lifecycle: "FULLY_LABELED",
+            audit: {result_classification: "H1_ACTIVE", entry_hit_at: stamp},
+          }]}],
+        } : url.includes("/paper/pending") ? [{
+          execution_id: "pending1", symbol: "VEYAS", requested_at: stamp, status: "PENDING_NEXT_BAR",
+        }] : url.includes("/performance/summary") ? {realized_pnl: 0, open_positions: 0, closed_trades: 0, unverifiable_trades: 0} : [],
+      ),
+    })));
+    render(<MemoryRouter initialEntries={["/tracking"]}><App /></MemoryRouter>);
+    expect(await screen.findByText("VEYAS")).toBeInTheDocument();
+    expect(await screen.findByText("THYAO")).toBeInTheDocument();
+    expect(screen.getByText("Aktif sinyal planları")).toBeInTheDocument();
+    expect(screen.queryByText("Doğrulanamayan İşlemler")).not.toBeInTheDocument();
+  });
+});

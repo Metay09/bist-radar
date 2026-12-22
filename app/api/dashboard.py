@@ -6,6 +6,7 @@ from pathlib import Path
 
 from sqlalchemy import desc, func, select
 
+from app.core.config import get_settings
 from app.data.research import load_universe
 from app.data.research_repository import ResearchRepository
 from app.database.base import (
@@ -220,14 +221,22 @@ def dashboard_trade_plans() -> list[dict[str, object]]:
 
 def _persisted_plans(candidate_rows: list[dict[str, object]]) -> dict[str, dict[str, object]]:
     closed = not market_open()
+
+    def view(plan: dict[str, object]) -> dict[str, object]:
+        stamp = _parse_timestamp(plan.get("timestamp"))
+        age = (datetime.now(UTC) - stamp.astimezone(UTC)).total_seconds() / 60 if stamp else None
+        return {str(key): value for key, value in plan.items()} | {
+            "market_closed": closed,
+            "data_age_minutes": max(0, age) if age is not None else None,
+            "stale": age is None or age > get_settings().intraday_stale_minutes,
+        }
+
     result: dict[str, dict[str, object]] = {}
     missing_ids: dict[str, str] = {}
     for candidate in candidate_rows:
         plan = candidate.get("trade_plan_snapshot")
         if isinstance(plan, dict):
-            result[str(candidate["symbol"])] = {str(key): value for key, value in plan.items()} | {
-                "market_closed": closed
-            }
+            result[str(candidate["symbol"])] = view(plan)
         elif candidate.get("signal_id"):
             missing_ids[str(candidate["signal_id"])] = str(candidate["symbol"])
     if missing_ids:
@@ -238,9 +247,7 @@ def _persisted_plans(candidate_rows: list[dict[str, object]]) -> dict[str, dict[
         for row in rows:
             plan = row.features.get("trade_plan_snapshot")
             if isinstance(plan, dict):
-                result[missing_ids[row.signal_id]] = {
-                    str(key): value for key, value in plan.items()
-                } | {"market_closed": closed}
+                result[missing_ids[row.signal_id]] = view(plan)
     return result
 
 

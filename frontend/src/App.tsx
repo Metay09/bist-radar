@@ -20,13 +20,13 @@ import type {
 import { Icon } from "./design-system/Icon";
 import { cachedRequest, readCached } from "./read-cache";
 
-const trNumber = (n: number, d = 2) =>
-  new Intl.NumberFormat("tr-TR", {
+const trNumber = (n: number | null | undefined, d = 2) =>
+  n == null || !Number.isFinite(Number(n)) ? "—" : new Intl.NumberFormat("tr-TR", {
     minimumFractionDigits: d,
     maximumFractionDigits: d,
   }).format(n);
 const trDate = (v: string | null | undefined) =>
-  v
+  v && Number.isFinite(Date.parse(v))
     ? new Intl.DateTimeFormat("tr-TR", {
       dateStyle: "short",
       timeStyle: "short",
@@ -66,6 +66,17 @@ const labels: Record<string, string> = {
   EXPIRED_H2: "Süre doldu · H2",
   PLAN_UNAVAILABLE: "Eski plan · doğrulanamaz",
   MODEL_READY: "Model hazır",
+  RUNNING: "Çalışma sürüyor",
+  UNHEALTHY: "Hata",
+  STALE: "Eski veri",
+  DELAYED: "Gecikmeli",
+  PENDING: "Sonuç henüz işlenmedi",
+  UNVERIFIABLE: "Doğrulanamıyor",
+  NO: "Doğrulanmadı",
+  INSUFFICIENT: "Yetersiz kanıt",
+  MODEL_DEGRADED: "Model başarımı yetersiz",
+  SHADOW: "Araştırma modu",
+  PENDING_NEXT_BAR: "Sonraki tamamlanmış fiyat barı bekleniyor",
   ENTRY_AWARE_LOGISTIC: "Giriş duyarlı olasılık modeli",
 };
 const trLabel = (v: string | null | undefined) =>
@@ -140,7 +151,7 @@ const tourSteps = [
   ],
 ];
 
-type LoadOptions = { retryDelays?: number[]; cacheKey?: string };
+type LoadOptions = { retryDelays?: number[]; cacheKey?: string; refreshMs?: number };
 
 function useLoad<T>(
   load: (signal?: AbortSignal) => Promise<T>,
@@ -162,7 +173,7 @@ function useLoad<T>(
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
     const cached = cacheKey ? readCached<T>(cacheKey) : undefined;
-    if (cached) setData(cached.data);
+    setData(cached?.data);
     setLoading(!cached);
     setRefreshing(Boolean(cached));
     setRetrying(false);
@@ -204,6 +215,13 @@ function useLoad<T>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, reloadKey]);
   const reload = useCallback(() => setReloadKey((x) => x + 1), []);
+  useEffect(() => {
+    if (!options.refreshMs) return;
+    const refresh = () => { if (document.visibilityState === "visible") reload(); };
+    const timer = setInterval(refresh, options.refreshMs);
+    window.addEventListener("focus", refresh);
+    return () => { clearInterval(timer); window.removeEventListener("focus", refresh); };
+  }, [options.refreshMs, reload]);
   const reloadLatest = useCallback(() => {
     supersede.current = true;
     setReloadKey((x) => x + 1);
@@ -561,15 +579,17 @@ function Radar() {
   }, [strength]);
   useEffect(() => { sessionStorage.setItem(radarState.sort, sort); }, [sort]);
   const reloadSnapshot = snapshot.reload;
+  const reloadSummary = summary.reload;
+  const reloadUniverse = universe.reload;
   const reloadOpportunityLatest = opportunities.reloadLatest;
   const latestOpportunitySnapshot = useRef(opportunities.data?.snapshot_id);
   useEffect(() => { latestOpportunitySnapshot.current = opportunities.data?.snapshot_id; }, [opportunities.data?.snapshot_id]);
   useEffect(() => {
     const check = () => {
       if (document.visibilityState !== "visible") return;
-      reloadSnapshot();
+      reloadSnapshot(); reloadSummary(); reloadUniverse(); reloadOpportunityLatest();
     };
-    const timer = setInterval(check, snapshot.data?.market_open ? 25_000 : 5 * 60_000);
+    const timer = setInterval(check, snapshot.data?.market_open ? 60_000 : 5 * 60_000);
     const foreground = () => { if (document.visibilityState === "visible") check(); };
     document.addEventListener("visibilitychange", foreground);
     window.addEventListener("focus", foreground);
@@ -580,7 +600,7 @@ function Radar() {
       window.removeEventListener("focus", foreground);
       window.removeEventListener("online", foreground);
     };
-  }, [snapshot.data?.market_open, reloadSnapshot]);
+  }, [snapshot.data?.market_open, reloadSnapshot, reloadSummary, reloadUniverse, reloadOpportunityLatest]);
   useEffect(() => {
     if (snapshot.data?.snapshot_id && latestOpportunitySnapshot.current &&
         snapshot.data.snapshot_id !== latestOpportunitySnapshot.current) reloadOpportunityLatest();
@@ -627,21 +647,23 @@ function Radar() {
   );
   if (!summary.data) return <State error={summary.error} />;
   const s = summary.data;
+  const displayedFreshness = snapshot.data?.snapshot_id === opportunities.data?.snapshot_id
+    ? snapshot.data?.freshness || s.freshness : s.freshness;
   return (
     <>
       <Header
         title="Radar"
         subtitle="BIST Tüm taranıyor · gün içi momentum ve aday görünümü"
       />
-      <div className={`fresh ${s.freshness.state.toLowerCase()}`}>
-        <b>{s.freshness.label}</b>
+      <div className={`fresh ${displayedFreshness.state.toLowerCase()}`}>
+        <b>{displayedFreshness.label}</b>
         <span>
           {s.provider} · {trDate(opportunities.data?.data_timestamp || s.data_timestamp)}
         </span>
       </div>
       <div className="read-status" aria-live="polite">
-        {opportunities.retrying ? "↻ Bağlantı yeniden deneniyor" : opportunities.refreshing ? "↻ Güncelleniyor" : opportunities.error && opportunities.data ? "⚠ Son geçerli veri gösteriliyor" : s.market_open ? "● Güncel" : "Piyasa kapalı"}
-        <button onClick={() => { snapshot.reload(); opportunities.reload(); }} disabled={opportunities.refreshing}>↻ Yenile</button>
+        {opportunities.retrying ? "↻ Bağlantı yeniden deneniyor" : opportunities.refreshing ? "↻ Güncelleniyor" : opportunities.error || snapshot.error || summary.error ? "⚠ Bağlantı sorunu — son alınan veri" : displayedFreshness.label}
+        <button onClick={() => { snapshot.reload(); opportunities.reload(); summary.reload(); universe.reload(); rows.reload(); }} disabled={opportunities.refreshing}>↻ Yenile</button>
       </div>
       <div className="warning">
         Yahoo/yfinance verileri araştırma amaçlı ve doğrulanmamış kaynaktır.{" "}
@@ -650,9 +672,9 @@ function Radar() {
       <section className="universe-strip">
         <b>BIST Tüm Evreni</b>
         <span>
-          {universe.data?.eligible_for_radar == null
+          {universe.data?.actually_scanned == null
             ? "Kapsam hesaplanıyor"
-            : `${String(universe.data.eligible_for_radar)} uygun hisseden tarandı · %${trNumber(Number(universe.data.coverage_percent || 0))} kapsam`}
+            : `${String(universe.data.actually_scanned)} / ${String(universe.data.total_active_equities ?? "—")} hisse tarandı · %${trNumber(Number(universe.data.scan_coverage_percent))} kapsam`}
         </span>
       </section>
       <section className="metrics">
@@ -692,7 +714,7 @@ function Radar() {
           <select aria-label="Radar sıralaması" value={sort} onChange={(e) => setSort(e.target.value)}>
             <option value="priority">Önem</option><option value="radar">Radar</option><option value="rvol">RVOL</option>
             <option value="momentum">Momentum</option><option value="rr">Risk / Getiri</option><option value="newest">En Yeni</option>
-            <option value="distance">Entry zone distance</option>
+            <option value="distance">Kırılıma uzaklık</option>
           </select>
         </label>
         <div
@@ -705,6 +727,7 @@ function Radar() {
             ["BIST100", "BIST 100"],
             ["VERY_STRONG_CANDIDATE", "Çok Güçlü"],
             ["STRONG_CANDIDATE", "Güçlü"],
+            ["CANDIDATE", "Aday"],
             ["WATCH", "Takipte"],
           ].map(([key, label]) => (
             <button
@@ -716,8 +739,8 @@ function Radar() {
             </button>
           ))}
         </div>
-        {rows.error ? (
-          <State error={rows.error} />
+        {!displayRows ? (
+          <State error={opportunities.error || rows.error} />
         ) : filtered.length ? (
           <CandidateList
             rows={filtered}
@@ -887,7 +910,7 @@ function PlanBadge({
   if (!plan || !sameSnapshot(candidateTimestamp, plan.timestamp))
     return <span className="tag neutral plan-pending">Plan güncelleniyor</span>;
   return plan ? (
-    <span className={`tag ${planTone(plan.status)}`}>{planLabel(plan)}</span>
+    <span className={`tag ${plan.stale || plan.market_closed ? "neutral" : planTone(plan.status)}`}>{planLabel(plan)}</span>
   ) : null;
 }
 
@@ -1146,8 +1169,8 @@ function Stock() {
   const shadow = useLoad(() => api.symbolShadow(symbol), [symbol], { cacheKey: `symbol-shadow:${symbol}` });
   const latestShadow = useLoad(() => api.latestSymbolShadow(symbol), [symbol], { cacheKey: `symbol-latest-shadow:${symbol}` });
   const [tab, setTab] = useState("summary");
-  if (!result.data && warm) return <WarmStock opportunity={warm} />;
-  if (!result.data) return <State error={result.error} />;
+  if ((!result.data || result.data.symbol !== symbol) && warm) return <WarmStock opportunity={warm} />;
+  if (!result.data || result.data.symbol !== symbol) return <State error={result.error} />;
   const d: Detail = result.data,
     c = d.candidate,
     m = d.universe_metadata;
@@ -1161,6 +1184,7 @@ function Stock() {
         <div><span className="eyebrow">ŞİMDİKİ KARAR</span><h2>Karar: {planLabel(d.trade_plan)}</h2><p>{d.trade_plan.explanation?.[0] || "Plan bağlamı henüz oluşmadı."}</p></div>
         <div className="hero-score"><small>RADAR</small><strong>{c?.radar_score ?? "—"}</strong><span>{c ? trLabel(c.classification) : "Veri yok"}</span></div>
       </section>
+      {result.error && <div className="warning">Bağlantı sorunu — son alınan sembol verisi.</div>}
       <ShadowSecondOpinion data={latestShadow.data} error={latestShadow.error} />
       <div className={`fresh ${d.freshness.state.toLowerCase()}`}>
         {d.freshness.label}
@@ -1244,7 +1268,7 @@ function Stock() {
       {tab === "history" && (
         <section className="panel">
           <h2>Sonuçlar</h2>
-          {results.data?.length ? (
+          {!results.data ? <State error={results.error} /> : results.data.length ? (
             <div className="history-list">
               {results.data.map((s) => (
                 <SignalHistory key={s.signal_id} signal={s} />
@@ -1356,14 +1380,16 @@ function ShadowSecondOpinion({
 function Signals() {
   const [bucket, setBucket] = useState("");
   const [status, setStatus] = useState("");
+  const [page, setPage] = useState(1);
   const query = () => {
     const p = new URLSearchParams();
+    if (page > 1) p.set("page", String(page));
     if (bucket) p.set("score_bucket", bucket);
     if (status) p.set("status", status);
     const value = p.toString();
     return value ? `?${value}` : "";
   };
-  const result = useLoad(() => api.signals(query()), [bucket, status], { cacheKey: `history:${query()}` });
+  const result = useLoad(() => api.signals(query()), [bucket, status, page], { cacheKey: `history:${query()}` });
   const daily = useLoad(api.daily, [], { cacheKey: "history-daily" });
   const days = Array.isArray(daily.data) ? daily.data : [];
   const latest = days[0] || {};
@@ -1373,14 +1399,16 @@ function Signals() {
         title="Sinyal Takibi"
         subtitle="Alım aktivasyonundan stop ve hedeflere kadar kronolojik, denetlenebilir sonuçlar"
       />
+      {daily.error && <State error={daily.error} />}
+      <p className="muted">Son kayıtlı sinyal günü: {String(latest.date ?? "Veri yok")}</p>
       <section className="tracking-summary">
-        <Metric label="Toplam sinyal" value={Number(latest.total || 0)} />
-        <Metric label="Alım gerçekleşti" value={Number(latest.entered || 0)} />
-        <Metric label="Alım olmadı" value={Number(latest.no_entry || 0)} />
-        <Metric label="Stop" value={Number(latest.stopped || 0)} />
+        <Metric label="Toplam sinyal" value={latest.total == null ? "—" : Number(latest.total)} />
+        <Metric label="Alım gerçekleşti" value={latest.entered == null ? "—" : Number(latest.entered)} />
+        <Metric label="Alım olmadı" value={latest.no_entry == null ? "—" : Number(latest.no_entry)} />
+        <Metric label="Stop" value={latest.stopped == null ? "—" : Number(latest.stopped)} />
         <Metric
           label="H1 / H2 / H3"
-          value={`${String(latest.h1_hits || 0)} / ${String(latest.h2_hits || 0)} / ${String(latest.h3_hits || 0)}`}
+          value={`${String(latest.h1_hits ?? "—")} / ${String(latest.h2_hits ?? "—")} / ${String(latest.h3_hits ?? "—")}`}
         />
       </section>
       <div className="method-note">
@@ -1398,11 +1426,14 @@ function Signals() {
           ["NO_ENTRY", "Alım olmadı"],
           ["STOPPED", "Stop"],
           ["H3_REACHED", "H3"],
+          ["EXPIRED_H0", "Hedef yok"],
+          ["EXPIRED_H1", "Süre doldu H1"],
+          ["EXPIRED_H2", "Süre doldu H2"],
         ].map(([key, label]) => (
           <button
             key={key || "all-status"}
             className={status === key ? "active" : ""}
-            onClick={() => setStatus(key)}
+            onClick={() => { setStatus(key); setPage(1); }}
           >
             {label}
           </button>
@@ -1413,7 +1444,7 @@ function Signals() {
           <button
             key={x || "all-score"}
             className={bucket === x ? "active" : ""}
-            onClick={() => setBucket(x)}
+            onClick={() => { setBucket(x); setPage(1); }}
           >
             {x || "Tüm skorlar"}
           </button>
@@ -1431,6 +1462,11 @@ function Signals() {
         ) : (
           <State empty text="Bu filtrelerle eşleşen işlem planı yok." />
         )}
+        <div className="tabs">
+          <button disabled={page === 1 || result.loading} onClick={() => setPage((x) => x - 1)}>Önceki</button>
+          <span>Sayfa {page}</span>
+          <button disabled={result.loading || (result.data?.length ?? 0) < 50} onClick={() => setPage((x) => x + 1)}>Sonraki</button>
+        </div>
       </section>
     </>
   );
@@ -1500,7 +1536,7 @@ function SignalHistory({ signal: s }: { signal: Signal }) {
                   ? `Gerçekleşti · ${trDate(String(audit.entry_hit_at))}`
                   : state === "NO_ENTRY"
                     ? "Pencere kapandı · gerçekleşmedi"
-                    : "8 mumluk pencere açık"}
+                    : terminal ? "Giriş gerçekleşmedi" : state === "WAITING_ENTRY" ? "8 mumluk giriş penceresi" : "Giriş durumu henüz doğrulanmadı"}
               </span>
             </div>
             <div className={audit.stop_hit_at ? "stopped" : "muted-step"}>
@@ -1586,33 +1622,35 @@ function SignalHistory({ signal: s }: { signal: Signal }) {
   );
 }
 function Tracking() {
-  const signals = useLoad(() => api.signals("?limit=50"), [], { cacheKey: "tracking-signals" });
-  const rows = signals.data || [];
-  const groups = [
-    ["ALIM İÇİN HAZIR", ["ENTRY_READY", "GIRIS_BOLGESINDE", "BREAKOUT_ONAYI"]],
-    ["ALIM BEKLENİYOR", ["WAITING_ENTRY", "GIRIS_BEKLENIYOR"]],
-    ["AKTİF İŞLEM", ["ENTRY_ACTIVE", "H1_ACTIVE", "H2_ACTIVE"]],
-    ["MÜDAHALE GEREKEN", ["STOPPED", "TIME_EXIT", "THESIS_INVALIDATED"]],
-    ["BUGÜN TAMAMLANAN", ["H3_REACHED", "NO_ENTRY", "EXPIRED_H0", "EXPIRED_H1", "EXPIRED_H2"]],
-  ] as const;
+  const tracking = useLoad(api.tracking, [], { cacheKey: "tracking-groups-v2", refreshMs: 60_000 });
+  const names: Record<string, string> = {
+    waiting: "Giriş bekleyen sinyal planları",
+    active: "Aktif sinyal planları",
+    completed: "Bugün tamamlanan sinyal planları",
+    unprocessed: "Bugün sonucu henüz işlenmemiş sinyaller",
+  };
   return <>
-    <Header title="Takip" subtitle="Hazır setup’lar, aktif işlemler ve müdahale gerektiren durumlar" />
-    <div className="tracking-groups">
-      {groups.map(([title, states]) => {
-        const matches = rows.filter((row) => states.includes(String(row.lifecycle) as never));
-        return <section className="panel tracking-group" key={title}>
-          <div className="section-title"><h2>{title}</h2><span>{matches.length}</span></div>
-          {matches.length ? matches.slice(0, 8).map((row) => <SignalHistory key={row.signal_id} signal={row} />) :
-            <State empty text={title === "ALIM İÇİN HAZIR" ? "Henüz alıma hazır setup yok." : "Bu grupta güncel kayıt yok."} />}
-        </section>;
-      })}
+    <Header title="Takip" subtitle="Sinyal planları ile otomatik sanal portföy ayrı izlenir" />
+    <div className="read-status">
+      <span>{tracking.error ? "Bağlantı sorunu — son alınan veri" : tracking.refreshing ? "Güncelleniyor" : "Otomatik yenileme: 60 sn"}</span>
+      <button onClick={tracking.reload}>Yenile</button>
     </div>
     <Portfolio embedded />
+    <SectionHeader title="Sinyal planları" subtitle="Araştırma amaçlı plan takibi; sanal portföyde gerçekleşmiş alım anlamına gelmez." />
+    {!tracking.data ? <State error={tracking.error} /> : <div className="tracking-groups">
+      {(tracking.data.groups || []).map((group) => <section className="panel tracking-group" key={group.key}>
+        <div className="section-title"><h2>{names[group.key] || group.key}</h2><span>{group.count}</span></div>
+        {group.rows.length ? group.rows.map((row) => <SignalHistory key={row.signal_id} signal={row} />) :
+          <State empty text="Bu grupta kayıt yok." />}
+        {group.count > group.rows.length && <p className="muted">Son {group.rows.length} kayıt gösteriliyor. <Link to="/history">Sinyal geçmişini aç</Link></p>}
+      </section>)}
+    </div>}
   </>;
 }
 function Portfolio({ embedded = false }: { embedded?: boolean }) {
-  const result = useLoad(api.performance, [], { cacheKey: "tracking-performance" });
-  const trades = useLoad(api.trades, [], { cacheKey: "tracking-trades" });
+  const result = useLoad(api.performance, [], { cacheKey: "tracking-performance-v2", refreshMs: 60_000 });
+  const trades = useLoad(api.trades, [], { cacheKey: "tracking-trades-v2", refreshMs: 60_000 });
+  const pending = useLoad(api.pending, [], { cacheKey: "tracking-paper-pending", refreshMs: 60_000 });
   const d = result.data;
   const rows = trades.data || [];
   return (
@@ -1630,7 +1668,7 @@ function Portfolio({ embedded = false }: { embedded?: boolean }) {
             ["Gerçekleşen K/Z", d.realized_pnl],
             ["Açık Pozisyon", d.open_positions],
             ["Kapalı İşlem", d.closed_trades],
-            ["Doğrulanamayan", d.unverifiable_trades ?? 0],
+            ["Giriş Bekleyen", pending.data?.length ?? "Veri yok"],
             ["Güncel Portföy", d.mtm_equity ?? "Veri yok"],
           ].map(([a, b]) => (
             <article key={String(a)}>
@@ -1640,6 +1678,18 @@ function Portfolio({ embedded = false }: { embedded?: boolean }) {
           ))}
         </section>
       )}
+      <section className="panel">
+        <div className="panelhead"><h2>Otomatik giriş bekleyenler</h2><button onClick={() => { pending.reload(); trades.reload(); result.reload(); }}>Yenile</button></div>
+        <p>Uygun Radar sinyali sonrası tamamlanmış fiyat barı beklenir. Giriş kesinleşmeden pozisyon açılmaz.</p>
+        {!pending.data ? <State error={pending.error} /> : pending.data.length ? pending.data.map((row) => (
+          <article className="status" key={row.execution_id}>
+            <Link to={`/symbol/${row.symbol}`}><b>{row.symbol}</b></Link>
+            <span>{trDate(row.requested_at)} · {trLabel(row.status)}</span>
+          </article>
+        )) : <State empty text="Giriş bekleyen sanal işlem yok." />}
+      </section>
+      {(result.error || trades.error || pending.error) && <State error="Portföy verileri güncellenemedi." />}
+      {!trades.data ? <State error={trades.error} /> : <>
       <TradeSection
         title="Açık Pozisyonlar"
         rows={rows.filter((x) => !x.exit_time && x.status !== "UNVERIFIABLE")}
@@ -1648,10 +1698,11 @@ function Portfolio({ embedded = false }: { embedded?: boolean }) {
         title="Kapalı İşlemler"
         rows={rows.filter((x) => Boolean(x.exit_time))}
       />
-      <TradeSection
+      {rows.some((x) => x.status === "UNVERIFIABLE") && <TradeSection
         title="Doğrulanamayan İşlemler"
         rows={rows.filter((x) => x.status === "UNVERIFIABLE")}
-      />
+      />}
+      </>}
     </>
   );
 }
@@ -1693,7 +1744,7 @@ function TradeSection({ title, rows }: { title: string; rows: PaperTrade[] }) {
                 {t.exit_time && (
                   <>
                     <dt>Çıkış</dt>
-                    <dd>{trNumber(t.exit_price || 0)}</dd>
+                    <dd>{trNumber(t.exit_price)}</dd>
                     <dt>Gerçekleşen K/Z</dt>
                     <dd>{trNumber(t.net_return)} TL</dd>
                     <dt>Çıkış nedeni</dt>
@@ -1724,52 +1775,57 @@ function Analysis() {
   const ml = useLoad(api.ml, [], { cacheKey: "analysis-ml" });
   const acc = useLoad(api.accuracy, [], { cacheKey: "analysis-accuracy" });
   const evidence = useLoad(api.evidence, [], { cacheKey: "analysis-evidence" });
-  const ready = Number(ml.data?.training_eligible || 0) > 0;
+  const dailyScan = useLoad(api.dailyScan, [], { cacheKey: "analysis-daily-scan" });
+  const ready = ml.data?.status === "MODEL_READY" && Boolean(ml.data?.current_model);
   return (
     <>
       <Header
         title="Öğrenme ve Doğrulama"
         subtitle="Giriş, stop ve hedef olasılıklarını yalnız sonuçlanmış gerçek planlardan öğrenir"
       />
+      <div className="read-status"><span>Araştırma verileri</span><button onClick={() => { ml.reload(); acc.reload(); evidence.reload(); dailyScan.reload(); }}>Yenile</button></div>
+      {(ml.error || acc.error || evidence.error) && <State error="Bazı analiz verileri alınamadı." />}
       <section className="analysis-summary">
         <Metric
           label="Toplam Radar sinyali"
-          value={Number(ml.data?.observations || 0)}
+          value={ml.data?.observations == null ? "—" : Number(ml.data.observations)}
         />
         <Metric
           label="Temiz eğitim örneği"
-          value={Number(ml.data?.training_eligible || 0)}
+          value={ml.data?.training_eligible == null ? "—" : Number(ml.data.training_eligible)}
         />
         <Metric
           label="Üretilen tahmin"
-          value={Number(ml.data?.predictions || 0)}
+          value={ml.data?.predictions == null ? "—" : Number(ml.data.predictions)}
         />
       </section>
       <section className="panel shadow evidence-dashboard">
         <div className="panelhead">
           <div>
             <span className="eyebrow">KANIT DURUMU</span>
-            <h2>Autonomous evidence accumulation</h2>
-            <p>Gerçek outcome ve bağımsız OOS zaman blokları biriktikçe güncellenir.</p>
+            <h2>Araştırma ve doğrulama</h2>
+            <p>Geçmiş sonuçlar ve eğitim dışı test verileri biriktikçe güncellenir.</p>
           </div>
-          <span className="tag neutral">Radar decision effect: NONE</span>
+          <span className="tag neutral">Radar kararına etkisi: YOK</span>
         </div>
         {!evidence.data ? <State error={evidence.error} /> : (
           <div className="learning-grid">
-            <dt>15m observations</dt><dd>{String(evidence.data["15m_observations"] || 0)}</dd>
-            <dt>5m observations</dt><dd>{String(evidence.data["5m_observations"] || 0)}</dd>
-            <dt>5m latency maturity</dt><dd>{String((evidence.data.latency as Record<string, unknown>)?.maturity || "INSUFFICIENT")}</dd>
-            <dt>Mature labels</dt><dd>{String(evidence.data.mature_labels || 0)}</dd>
-            <dt>OOS sample / folds</dt><dd>{String(evidence.data.oos_sample || 0)} / {String(evidence.data.walk_forward_folds || 0)}</dd>
-            <dt>Predictive edge</dt><dd>{String(evidence.data.predictive_edge || "INSUFFICIENT")}</dd>
-            <dt>Economic edge</dt><dd>{String(evidence.data.economic_edge || "INSUFFICIENT")}</dd>
-            <dt>Current champion</dt><dd>{String(evidence.data.current_champion)}</dd>
-            <dt>Best challenger</dt><dd>{String(evidence.data.best_challenger || "Henüz yok")}</dd>
-            <dt>Challenger vs champion</dt><dd>{String(evidence.data.challenger_vs_champion)}</dd>
-            <dt>Expected-R improvement</dt><dd>{evidence.data.expected_r_improvement == null ? "INSUFFICIENT" : String(evidence.data.expected_r_improvement)}</dd>
-            <dt>Drawdown difference</dt><dd>{evidence.data.drawdown_difference == null ? "INSUFFICIENT" : String(evidence.data.drawdown_difference)}</dd>
-            <dt>Model status</dt><dd>{String(evidence.data.model_status)}</dd>
-            <dt>Auto promotion</dt><dd>NO</dd>
+            <dt>Rapor zamanı</dt><dd>{trDate(evidence.data.generated_at as string)}</dd>
+            <dt>Rapor durumu</dt><dd>{evidence.data.snapshot_status === "CURRENT" ? "Güncel rapor" : "Eski / doğrulanmamış rapor"}</dd>
+            <dt>15 dk kayıt</dt><dd>{String(evidence.data["15m_observations"] || 0)}</dd>
+            <dt>5 dk kayıt</dt><dd>{String(evidence.data["5m_observations"] || 0)}</dd>
+            <dt>5 dk veri kalitesi</dt><dd>{String((evidence.data.latency as Record<string, unknown>)?.maturity || "INSUFFICIENT")}</dd>
+            <dt>Sonuçlanmış örnek</dt><dd>{String(evidence.data.mature_labels || 0)}</dd>
+            <dt>Eğitim dışı örnek / dönem</dt><dd>{String(evidence.data.oos_sample || 0)} / {String(evidence.data.walk_forward_folds || 0)}</dd>
+            <dt>Tahmin üstünlüğü</dt><dd>{trLabel(String(evidence.data.predictive_edge || "INSUFFICIENT"))}</dd>
+            <dt>Ekonomik üstünlük</dt><dd>{trLabel(String(evidence.data.economic_edge || "INSUFFICIENT"))}</dd>
+            <dt>Mevcut strateji</dt><dd>{String(evidence.data.current_champion)}</dd>
+            <dt>Alternatif model</dt><dd>{String(evidence.data.best_challenger || "Henüz yok")}</dd>
+            <dt>Model karşılaştırması</dt><dd>{String(evidence.data.challenger_vs_champion)}</dd>
+            <dt>Beklenen R iyileşmesi</dt><dd>{evidence.data.expected_r_improvement == null ? "INSUFFICIENT" : String(evidence.data.expected_r_improvement)}</dd>
+            <dt>Düşüş farkı</dt><dd>{evidence.data.drawdown_difference == null ? "INSUFFICIENT" : String(evidence.data.drawdown_difference)}</dd>
+            <dt>Model durumu</dt><dd>{String(evidence.data.model_status)}</dd>
+            <dt>Otomatik model değişimi</dt><dd>Hayır</dd>
           </div>
         )}
       </section>
@@ -1826,6 +1882,19 @@ function Analysis() {
         </div>
       </section>
       <section className="panel">
+        <h2>Günlük analiz</h2>
+        {!dailyScan.data ? <State error={dailyScan.error} /> : <>
+          <p>{dailyScan.data.stale === false ? "Son tamamlanmış seans" : "Güncel günlük rapor henüz doğrulanmadı."}</p>
+          <dl className="learning-grid">
+            <dt>Seans tarihi</dt><dd>{String(dailyScan.data.session_date ?? "Doğrulanmamış")}</dd>
+            <dt>Rapor zamanı</dt><dd>{trDate(dailyScan.data.generated_at as string)}</dd>
+            <dt>Tarama kapsamı</dt><dd>{dailyScan.data.coverage_percent == null ? "—" : `%${trNumber(Number(dailyScan.data.coverage_percent))}`}</dd>
+          </dl>
+          {dailyScan.data.stale === false && Array.isArray(dailyScan.data.candidates) &&
+            (dailyScan.data.candidates.length ? <div className="trade-list">{(dailyScan.data.candidates as Record<string, unknown>[]).map((row) => <article className="status" key={String(row.symbol)}><Link to={`/symbol/${String(row.symbol)}`}>{String(row.symbol)}</Link><b>{String(row.score ?? "—")} / 100</b></article>)}</div> : <State empty text="Bu seansta aday yok." />)}
+        </>}
+      </section>
+      <section className="panel">
         <h2>Skor Grupları · gözlenen plan sonuçları</h2>
         {!acc.data ? (
           <State error={acc.error} />
@@ -1875,8 +1944,8 @@ function Analysis() {
   );
 }
 function System() {
-  const sys = useLoad(api.system, [], { cacheKey: "system-overview" });
-  const sum = useLoad(api.summary, [], { cacheKey: "dashboard-summary" });
+  const sys = useLoad(api.system, [], { cacheKey: "system-overview", refreshMs: 60_000 });
+  const sum = useLoad(api.summary, [], { cacheKey: "dashboard-summary", refreshMs: 60_000 });
   const universe = useLoad(api.universe, [], { cacheKey: "universe-summary" });
   const jobs = Array.isArray(sys.data?.worker_jobs)
     ? (sys.data.worker_jobs as Record<string, unknown>[])
@@ -1886,22 +1955,19 @@ function System() {
     string,
     { status?: string; metrics?: Record<string, unknown> }
   >;
-  const newData = !sum.data
-    ? "UNKNOWN"
-    : !sum.data.market_open
-      ? "MARKET_CLOSED"
-      : sum.data.freshness.state === "STALE"
-        ? "STALE"
-        : "FRESH";
+  const newData = sum.error ? "UNKNOWN" : sum.data?.freshness.state ?? "UNKNOWN";
   const newDataText = {
     MARKET_CLOSED: "Yeni veri beklenmiyor — piyasa kapalı.",
     STALE: "Yeni veri gecikiyor.",
+    DELAYED: "Veri gecikmeli; güncel alım koşulu doğrulanamaz.",
     FRESH: "Yeni veri akışı normal.",
     UNKNOWN: "Veri durumu bilinmiyor.",
   }[newData];
   return (
     <>
       <Header title="Sistem" subtitle="BIST Radar çalışma durumu" />
+      <div className="read-status"><span>Genel durum: {sys.error ? "Bilinmiyor" : trLabel(String(sys.data?.overall_status ?? "UNKNOWN"))}</span><button onClick={() => { sys.reload(); sum.reload(); universe.reload(); }}>Yenile</button></div>
+      {(sys.error || sum.error || universe.error) && <State error="Sistem durumu tamamen doğrulanamadı." />}
       <section className="panel system-board">
         <Status
           label="API"
@@ -1917,7 +1983,7 @@ function System() {
         />
         <Status
           label="Piyasa"
-          value={sum.data?.market_open ? "OPEN" : "CLOSED"}
+          value={!sum.data || sum.error ? "UNKNOWN" : sum.data.market_open ? "OPEN" : "CLOSED"}
         />
         <Status
           label="Otomatik Tarama"
@@ -1940,6 +2006,8 @@ function System() {
           <b className="muted">{newDataText}</b>
         </div>
         <div className="time-status">
+          <span><small>Veri kaynağı ortanca gecikme</small><b>{subsystems.provider?.metrics?.latency_p50_seconds == null ? "—" : `${trNumber(Number(subsystems.provider.metrics.latency_p50_seconds) / 60, 1)} dk`}</b></span>
+          <span><small>Veri gecikmesi %95</small><b>{subsystems.provider?.metrics?.latency_p95_seconds == null ? "—" : `${trNumber(Number(subsystems.provider.metrics.latency_p95_seconds) / 60, 1)} dk`}</b></span>
           <span>
             <small>Son veri güncelleme</small>
             <b>{trDate(sum.data?.last_data_update)}</b>
@@ -1975,11 +2043,12 @@ function UniverseSummary({ data }: { data?: Record<string, unknown> }) {
     ["Verisi alınabilen", data?.provider_available],
     ["Güncel", data?.fresh],
     ["Radar’a uygun", data?.eligible_for_radar],
+    ["Son taranan", data?.actually_scanned],
     [
       "Kapsama",
-      data?.coverage_percent == null
+      data?.scan_coverage_percent == null
         ? "Veri yok"
-        : `%${trNumber(Number(data.coverage_percent))}`,
+        : `%${trNumber(Number(data.scan_coverage_percent))}`,
     ],
   ];
   return (

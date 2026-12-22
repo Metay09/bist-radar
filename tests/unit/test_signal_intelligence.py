@@ -263,3 +263,24 @@ def test_training_threshold_trigger_and_persistence(monkeypatch) -> None:  # typ
         assert online.prediction_kind == "ONLINE"
         assert online.training_cutoff is not None
     assert events
+
+
+def test_tracking_groups_use_audit_and_terminal_day_not_label_lifecycle() -> None:
+    factory = database()
+    seed(factory, 4)
+    with factory.begin() as session:
+        a = session.get(SignalAuditRow, "s-0")
+        a.result_classification = "WAITING_ENTRY"
+        a.terminal_at = None
+        b = session.get(SignalAuditRow, "s-1")
+        b.result_classification = "H1_ACTIVE"
+        b.terminal_at = None
+        session.delete(session.get(SignalAuditRow, "s-2"))
+    repo = SignalIntelligence(factory)
+    day = datetime(2026, 8, 13).date()
+    assert repo.records(tracking_group="waiting")[1] == 1
+    assert repo.records(tracking_group="active")[1] == 1
+    assert repo.records(tracking_group="completed", terminal_day=day)[1] == 1
+    assert repo.records(tracking_group="unprocessed", day=day)[1] == 1
+    assert repo.records(tracking_group="completed", terminal_day=day + timedelta(days=1))[1] == 0
+    assert repo.records(tracking_group="completed", page=2, page_size=1)[1] == 1

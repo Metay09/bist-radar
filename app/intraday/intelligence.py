@@ -45,6 +45,8 @@ class SignalIntelligence:
         status: str | None = None,
         page: int = 1,
         page_size: int = 50,
+        tracking_group: str | None = None,
+        terminal_day: date | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         size = min(max(page_size, 1), 100)
         selected_page = max(page, 1)
@@ -65,6 +67,31 @@ class SignalIntelligence:
                 query = query.where(and_(score >= 80, score < 90))
             elif score_bucket == "70-79":
                 query = query.where(score < 80)
+            if tracking_group:
+                query = query.outerjoin(
+                    SignalAuditRow, SignalAuditRow.signal_id == MlFeatureSnapshotRow.signal_id
+                )
+                if tracking_group == "unprocessed":
+                    query = query.where(
+                        or_(
+                            SignalAuditRow.signal_id.is_(None),
+                            SignalAuditRow.result_classification == "PENDING",
+                        )
+                    )
+                elif tracking_group == "waiting":
+                    query = query.where(SignalAuditRow.result_classification == "WAITING_ENTRY")
+                elif tracking_group == "active":
+                    query = query.where(SignalAuditRow.result_classification.in_(ACTIVE_RESULTS))
+                elif tracking_group == "completed":
+                    query = query.where(SignalAuditRow.terminal_at.is_not(None))
+                else:
+                    raise ValueError("invalid tracking group")
+                if terminal_day is not None:
+                    start = datetime.combine(terminal_day, datetime.min.time(), tzinfo=ISTANBUL)
+                    query = query.where(
+                        SignalAuditRow.terminal_at >= start,
+                        SignalAuditRow.terminal_at < start + timedelta(days=1),
+                    )
             if status:
                 query = query.outerjoin(
                     SignalAuditRow,
@@ -85,7 +112,7 @@ class SignalIntelligence:
             rows = session.scalars(query.order_by(MlFeatureSnapshotRow.signal_time.desc())).all()
             signal_ids = [row.signal_id for row in rows]
             if not signal_ids:
-                return [], 0
+                return [], total
             outcomes = session.scalars(
                 select(MlOutcomeRow).where(MlOutcomeRow.signal_id.in_(signal_ids))
             ).all()
@@ -164,41 +191,66 @@ class SignalIntelligence:
         return self.records(symbol=symbol, page_size=100)[0]
 
     def _analysis_rows(self) -> list[dict[str, Any]]:
-        """Load analytics truth in three bounded set queries, not page-by-page rereads."""
+        """Project only analytics columns, avoiding heavy immutable plan/prediction JSON."""
         with self.session_factory() as session:
-            signals = session.scalars(select(MlFeatureSnapshotRow)).all()
-            outcomes = session.scalars(
-                select(MlOutcomeRow).where(MlOutcomeRow.horizon == "120m")
-            ).all()
-            audits = session.scalars(select(SignalAuditRow)).all()
-        outcome_by_signal = {row.signal_id: row for row in outcomes}
-        audit_by_signal = {row.signal_id: row for row in audits}
-        result: list[dict[str, Any]] = []
-        for signal in signals:
-            features = dict(signal.features)
-            score = int(features.get("radar_score", 0))
-            audit = audit_by_signal.get(signal.signal_id)
-            outcome = outcome_by_signal.get(signal.signal_id)
-            result.append(
-                features
-                | {
-                    "signal_timestamp": signal.signal_time,
-                    "radar_class": features.get("classification"),
-                    "lifecycle": signal.lifecycle,
-                    "score_bucket": "90+" if score >= 90 else "80-89" if score >= 80 else "70-79",
-                    "outcomes": {"120m": dict(outcome.outcome)} if outcome else {},
-                    "audit": {
-                        "entry_hit_at": audit.entry_hit_at if audit else None,
-                        "target1_hit_at": audit.target1_hit_at if audit else None,
-                        "target2_hit_at": audit.target2_hit_at if audit else None,
-                        "target3_hit_at": audit.target3_hit_at if audit else None,
-                        "ordering": audit.ordering if audit else "NONE",
-                        "result_classification": (
-                            audit.result_classification if audit else "PENDING"
-                        ),
-                    },
-                }
+            rows = session.execute(
+                select(
+                    MlFeatureSnapshotRow.signal_time,
+                    MlFeatureSnapshotRow.features["radar_score"].as_integer().label("score"),
+                    MlFeatureSnapshotRow.features["classification"]
+                    .as_string()
+                    .label("classification"),
+                    MlFeatureSnapshotRow.features["rvol"].as_float().label("rvol"),
+                    MlFeatureSnapshotRow.features["early_momentum_score"]
+                    .as_integer()
+                    .label("momentum"),
+                    MlFeatureSnapshotRow.lifecycle,
+                    MlOutcomeRow.outcome,
+                    SignalAuditRow.entry_hit_at,
+                    SignalAuditRow.target1_hit_at,
+                    SignalAuditRow.target2_hit_at,
+                    SignalAuditRow.target3_hit_at,
+                    SignalAuditRow.ordering,
+                    SignalAuditRow.result_classification,
+                )
+                .outerjoin(
+                    MlOutcomeRow,
+                    and_(
+                        MlOutcomeRow.signal_id == MlFeatureSnapshotRow.signal_id,
+                        MlOutcomeRow.horizon == "120m",
+                    ),
+                )
+                .outerjoin(
+                    SignalAuditRow, SignalAuditRow.signal_id == MlFeatureSnapshotRow.signal_id
+                )
+                .execution_options(yield_per=1000)
             )
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                score = row.score or 0
+                result.append(
+                    {
+                        "signal_timestamp": row.signal_time,
+                        "radar_class": row.classification,
+                        "rvol": row.rvol or 0,
+                        "early_momentum_score": row.momentum or 0,
+                        "lifecycle": row.lifecycle,
+                        "score_bucket": "90+"
+                        if score >= 90
+                        else "80-89"
+                        if score >= 80
+                        else "70-79",
+                        "outcomes": {"120m": row.outcome} if row.outcome else {},
+                        "audit": {
+                            "entry_hit_at": row.entry_hit_at,
+                            "target1_hit_at": row.target1_hit_at,
+                            "target2_hit_at": row.target2_hit_at,
+                            "target3_hit_at": row.target3_hit_at,
+                            "ordering": row.ordering or "NONE",
+                            "result_classification": row.result_classification or "PENDING",
+                        },
+                    }
+                )
         return result
 
     def daily(self, days: int = 7) -> list[dict[str, object]]:

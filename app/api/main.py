@@ -40,7 +40,7 @@ from app.data.intraday_research import IntradayResearchBackfill
 from app.data.research_repository import ResearchRepository
 from app.data.vendor_mock import MockVendorA, MockVendorB
 from app.data.yfinance_provider import YFinanceResearchProvider
-from app.database.base import EventRow, HistoricalDatasetRow, SessionLocal
+from app.database.base import EventRow, HistoricalDatasetRow, PaperExecutionEventRow, SessionLocal
 from app.intraday.intelligence import SignalIntelligence
 from app.intraday.outcomes import accuracy_buckets
 from app.intraday.repository import IntradayRepository
@@ -221,9 +221,6 @@ def universe_summary() -> dict[str, object]:
         if actually_scanned is not None and isinstance(active, int) and active
         else None
     )
-    if actually_scanned is not None:
-        summary["eligible_for_radar"] = actually_scanned
-        summary["coverage_percent"] = summary["scan_coverage_percent"]
     return summary
 
 
@@ -283,6 +280,28 @@ def paper_trades() -> list[dict[str, object]]:
             portfolio_id="paper-default", strategy_id="radar-intraday-v1"
         )
     ]
+
+
+@app.get("/paper/pending")
+def paper_pending() -> list[dict[str, object]]:
+    with SessionLocal() as session:
+        rows = session.scalars(
+            select(PaperExecutionEventRow)
+            .where(
+                PaperExecutionEventRow.source == "RESEARCH_PAPER",
+                PaperExecutionEventRow.status == "PENDING_NEXT_BAR",
+            )
+            .order_by(PaperExecutionEventRow.requested_at.desc())
+        )
+        return [
+            {
+                "execution_id": row.execution_id,
+                "symbol": row.symbol,
+                "requested_at": row.requested_at,
+                "status": row.status,
+            }
+            for row in rows
+        ]
 
 
 @app.get("/paper/performance")
@@ -665,6 +684,23 @@ def signal_history_endpoint(
         page=page,
         page_size=limit,
     )[0]
+
+
+@app.get("/signals/tracking")
+def signal_tracking() -> dict[str, object]:
+    from zoneinfo import ZoneInfo
+
+    today = datetime.now(ZoneInfo("Europe/Istanbul")).date()
+    groups = []
+    for key in ("waiting", "active", "completed", "unprocessed"):
+        rows, total = signal_intelligence.records(
+            tracking_group=key,
+            day=today if key == "unprocessed" else None,
+            terminal_day=today if key == "completed" else None,
+            page_size=8,
+        )
+        groups.append({"key": key, "count": total, "rows": rows})
+    return {"session_date": today.isoformat(), "groups": groups}
 
 
 @app.get("/signals/daily-summary")
