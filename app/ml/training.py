@@ -104,7 +104,25 @@ def _probability_quality(metrics: dict[str, Any]) -> dict[str, object]:
     }
 
 
-def run_shadow_training(*, force: bool = False) -> bool:
+def _metadata_timestamp(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value)
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return None
+
+
+def _prediction_kind(signal_time: datetime, training_cutoff: datetime | None) -> str:
+    return (
+        "ONLINE"
+        if training_cutoff is not None
+        and signal_time.astimezone(UTC) > training_cutoff.astimezone(UTC)
+        else "BACKFILL"
+    )
+
+
+def run_shadow_training(*, force: bool = False, allow_training: bool = True) -> bool:
     """Train entry-aware shadow probability heads and persist honest test metrics."""
     settings = get_settings()
     now = datetime.now(UTC)
@@ -149,14 +167,20 @@ def run_shadow_training(*, force: bool = False) -> bool:
         prior_count = prior.metadata_json.get("sample_count", 0) if prior else 0
         if (
             prior
-            and not force
+            and (not allow_training or not force)
             and prior.model_type == "ENTRY_AWARE_LOGISTIC"
-            and prior_count == len(rows)
+            and (prior_count == len(rows) or not allow_training)
         ):
             missing = [
                 signal for signal in all_signals if signal.signal_id not in prior_predictions
             ]
             raw_artifacts = prior.metadata_json.get("artifacts")
+            # Legacy models predate the explicit cutoff field. Their creation time
+            # is a conservative upper bound: no training row can mature after the
+            # artifact already exists. Signals must still be strictly newer.
+            prior_cutoff = (
+                _metadata_timestamp(prior.metadata_json.get("training_cutoff")) or prior.created_at
+            )
             if missing and isinstance(raw_artifacts, dict):
                 prior_artifacts = cast(dict[str, dict[str, object]], raw_artifacts)
                 matrix = np.asarray([_vector(row) for row in missing], dtype=float)
@@ -173,6 +197,11 @@ def run_shadow_training(*, force: bool = False) -> bool:
                                     signal_id=signal.signal_id,
                                     model_id=prior.model_id,
                                     created_at=now,
+                                    as_of=now,
+                                    training_cutoff=prior_cutoff,
+                                    prediction_kind=_prediction_kind(
+                                        signal.signal_time, prior_cutoff
+                                    ),
                                     predictions={
                                         "entry_probability": prior_predicted["entry"][index],
                                         "stop_probability": prior_predicted["stop"][index],
@@ -188,11 +217,34 @@ def run_shadow_training(*, force: bool = False) -> bool:
             mark_job(
                 "shadow_training",
                 True,
-                {"phase": "UP_TO_DATE", "eligible": len(rows), "scored": len(missing)},
+                {
+                    "phase": "INFERENCE_ONLY"
+                    if not allow_training and prior_count != len(rows)
+                    else "UP_TO_DATE",
+                    "eligible": len(rows),
+                    "scored": len(missing),
+                    "training_allowed": allow_training,
+                },
+            )
+            return False
+
+        if not allow_training:
+            mark_job(
+                "shadow_training",
+                True,
+                {
+                    "phase": "TRAINING_NOT_AUTHORIZED",
+                    "eligible": len(rows),
+                    "reason": "NO_COMPATIBLE_PRIOR_MODEL",
+                },
             )
             return False
 
         values = np.asarray([_vector(row) for row, _ in rows], dtype=float)
+        training_cutoff = max(
+            (audit.terminal_at for _, audit in rows if audit.terminal_at is not None),
+            default=None,
+        )
         artifacts: dict[str, dict[str, object]] = {}
         evaluation: dict[str, Any] = {}
         head_splits: dict[str, dict[str, int]] = {}
@@ -315,6 +367,9 @@ def run_shadow_training(*, force: bool = False) -> bool:
                         "shadow_only": True,
                         "maturity": sample_maturity(len(rows)),
                         "created_at": now.isoformat(),
+                        "training_cutoff": (
+                            training_cutoff.isoformat() if training_cutoff is not None else None
+                        ),
                         "feature_schema": FEATURE_SCHEMA_VERSION,
                         "policy_version": "adaptive-v1-h1-partial-trailing",
                         "train_dates": [
@@ -357,6 +412,9 @@ def run_shadow_training(*, force: bool = False) -> bool:
                         signal_id=signal.signal_id,
                         model_id=model_id,
                         created_at=now,
+                        as_of=now,
+                        training_cutoff=training_cutoff,
+                        prediction_kind=_prediction_kind(signal.signal_time, training_cutoff),
                         predictions={
                             "entry_probability": predicted["entry"][index],
                             "stop_probability": predicted["stop"][index],

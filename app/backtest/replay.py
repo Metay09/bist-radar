@@ -102,7 +102,20 @@ class HistoricalReplayEngine:
                 op, hi, lo = map(lambda x: Decimal(str(x)), (bar.open, bar.high, bar.low))
                 for trade in list(open_trades):
                     if trade.symbol == symbol:
-                        new_equity = self.execution.evaluate_exit(trade, now, op, hi, lo, equity)
+                        previous_close = (
+                            Decimal(str(visible.iloc[-2].close)) if len(visible) > 1 else None
+                        )
+                        new_equity = self.execution.evaluate_exit(
+                            trade,
+                            now,
+                            op,
+                            hi,
+                            lo,
+                            equity,
+                            volume=Decimal(str(bar.volume)) if hasattr(bar, "volume") else None,
+                            previous_close=previous_close,
+                            close=Decimal(str(bar.close)),
+                        )
                         if new_equity != equity:
                             equity = new_equity
                             peak = max(peak, equity)
@@ -139,7 +152,20 @@ class HistoricalReplayEngine:
                             {"signal_id": order.signal_id, "result": order.rejection_reason}
                         )
                     else:
-                        entered = self.execution.enter(order, now, op, equity, open_trades)
+                        entered = self.execution.enter(
+                            order,
+                            now,
+                            op,
+                            equity,
+                            open_trades,
+                            volume=Decimal(str(bar.volume)) if hasattr(bar, "volume") else None,
+                            previous_close=(
+                                Decimal(str(visible.iloc[-2].close)) if len(visible) > 1 else None
+                            ),
+                            high=Decimal(str(bar.high)),
+                            low=Decimal(str(bar.low)),
+                            close=Decimal(str(bar.close)),
+                        )
                         result.audits.append(
                             {
                                 "signal_id": order.signal_id,

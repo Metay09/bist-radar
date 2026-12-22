@@ -74,6 +74,7 @@ export type SnapshotStatus = {
 export type Summary = {
   provider: string;
   provider_health: string;
+  system_health?: string;
   paper_mode: boolean;
   research_only: boolean;
   market_open: boolean;

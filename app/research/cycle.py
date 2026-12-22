@@ -73,7 +73,11 @@ class AutonomousResearchCycle:
                 "elapsed_hours": retrain.elapsed_hours,
                 "policy": retrain.policy,
             }
-            trained = self.trainer(force=True) if retrain.eligible else self.trainer(force=False)
+            trained = (
+                self.trainer(force=True, allow_training=True)
+                if retrain.eligible
+                else self.trainer(force=False, allow_training=False)
+            )
             checkpoints["shadow_inference"] = "PASS"
             checkpoints["retraining"] = "TRAINED" if trained else retrain.reason
             metrics["model_trained"] = trained

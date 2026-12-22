@@ -1,0 +1,22 @@
+{
+  "calendar_id": "BIST-EQUITY-2026-OFFICIAL",
+  "timezone": "Europe/Istanbul",
+  "valid_from": "2026-01-01",
+  "valid_through": "2026-12-31",
+  "regular_open": "10:00",
+  "regular_close": "18:10",
+  "half_day_close": "13:00",
+  "provenance": {
+    "publisher": "Borsa Istanbul A.S.",
+    "holiday_url": "https://www.borsaistanbul.com/files/pay-piyasasi-2026-yili-tatil-tablosu.pdf",
+    "hours_url": "https://www.borsaistanbul.com/piyasalar/pay-piyasasi/islem-saatleri",
+    "verified_at": "2026-08-24"
+  },
+  "full_holidays": [
+    "2026-01-01", "2026-03-20", "2026-03-21", "2026-03-22",
+    "2026-04-23", "2026-05-01", "2026-05-19", "2026-05-27",
+    "2026-05-28", "2026-05-29", "2026-05-30", "2026-07-15",
+    "2026-08-30", "2026-10-29"
+  ],
+  "half_days": ["2026-03-19", "2026-05-26", "2026-10-28"]
+}

@@ -78,6 +78,9 @@ def test_feature_label_dataset_and_scorecard_are_restart_persistent() -> None:
                 signal_id="THYAO:15m:20260814T1000",
                 model_id="shadow-test",
                 created_at=now,
+                as_of=now - timedelta(hours=1),
+                training_cutoff=now - timedelta(hours=6),
+                prediction_kind="ONLINE",
                 predictions={
                     "entry_probability": 0.8,
                     "suggestion": "NO_TRADE",
@@ -135,8 +138,8 @@ def test_controlled_autonomous_cycle_is_idempotent_end_to_end() -> None:
     _terminal_signal(sessions, now)
     calls: list[bool] = []
 
-    def trainer(*, force: bool) -> bool:
-        calls.append(force)
+    def trainer(*, force: bool, allow_training: bool) -> bool:
+        calls.append(force and allow_training)
         return False
 
     cycle = AutonomousResearchCycle(

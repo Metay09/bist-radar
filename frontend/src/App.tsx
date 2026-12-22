@@ -1870,6 +1870,10 @@ function System() {
     ? (sys.data.worker_jobs as Record<string, unknown>[])
     : [];
   const scan = jobs.find((x) => String(x.job_name).includes("scan"));
+  const subsystems = (sys.data?.subsystems || {}) as Record<
+    string,
+    { status?: string; metrics?: Record<string, unknown> }
+  >;
   const newData = !sum.data
     ? "UNKNOWN"
     : !sum.data.market_open
@@ -1887,14 +1891,17 @@ function System() {
     <>
       <Header title="Sistem" subtitle="BIST Radar çalışma durumu" />
       <section className="panel system-board">
-        <Status label="API" value={sys.error ? "DEGRADED" : "HEALTHY"} />
+        <Status
+          label="API"
+          value={String(subsystems.api?.status || (sys.error ? "DEGRADED" : "UNKNOWN"))}
+        />
         <Status
           label="Veritabanı"
           value={String(sys.data?.database || "UNKNOWN")}
         />
         <Status
           label="Veri Kaynağı"
-          value={String(sum.data?.provider_health || "UNKNOWN")}
+          value={String(subsystems.provider?.status || sum.data?.provider_health || "UNKNOWN")}
         />
         <Status
           label="Piyasa"
@@ -1902,7 +1909,19 @@ function System() {
         />
         <Status
           label="Otomatik Tarama"
-          value={String(scan?.status || "IDLE")}
+          value={String(subsystems.scan_scheduler?.status || scan?.status || "UNKNOWN")}
+        />
+        <Status
+          label="Veri Tazeliği"
+          value={String(subsystems.market_data_freshness?.status || "UNKNOWN")}
+        />
+        <Status
+          label="Araştırma Döngüsü"
+          value={String(subsystems.research_cycle?.status || "UNKNOWN")}
+        />
+        <Status
+          label="ML Shadow"
+          value={String(subsystems.ml_shadow?.status || "UNKNOWN")}
         />
         <div className="status status-wide">
           <span>Yeni piyasa verisi</span>

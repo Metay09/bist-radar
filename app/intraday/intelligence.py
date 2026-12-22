@@ -5,7 +5,7 @@ from statistics import median
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 
 from app.database.base import (
     MlDatasetRow,
@@ -21,6 +21,7 @@ from app.database.base import (
 
 ISTANBUL = ZoneInfo("Europe/Istanbul")
 HORIZONS = ("15m", "30m", "60m", "120m", "EOD", "NEXT_DAY")
+ACTIVE_RESULTS = ("ENTRY_ACTIVE", "H1_ACTIVE", "H2_ACTIVE")
 
 
 def _local_day(value: datetime) -> date:
@@ -57,13 +58,30 @@ class SignalIntelligence:
                     MlFeatureSnapshotRow.signal_time >= start,
                     MlFeatureSnapshotRow.signal_time < start + timedelta(days=1),
                 )
-            database_page = not score_bucket and not status
+            score = MlFeatureSnapshotRow.features["radar_score"].as_integer()
+            if score_bucket == "90+":
+                query = query.where(score >= 90)
+            elif score_bucket == "80-89":
+                query = query.where(and_(score >= 80, score < 90))
+            elif score_bucket == "70-79":
+                query = query.where(score < 80)
+            if status:
+                query = query.outerjoin(
+                    SignalAuditRow,
+                    SignalAuditRow.signal_id == MlFeatureSnapshotRow.signal_id,
+                )
+                audit_results = ACTIVE_RESULTS if status == "ENTRY_ACTIVE" else (status,)
+                query = query.where(
+                    or_(
+                        MlFeatureSnapshotRow.lifecycle == status,
+                        SignalAuditRow.result_classification.in_(audit_results),
+                    )
+                )
             total = (
                 session.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
                 or 0
             )
-            if database_page:
-                query = query.offset((selected_page - 1) * size).limit(size)
+            query = query.offset((selected_page - 1) * size).limit(size)
             rows = session.scalars(query.order_by(MlFeatureSnapshotRow.signal_time.desc())).all()
             signal_ids = [row.signal_id for row in rows]
             if not signal_ids:
@@ -80,8 +98,11 @@ class SignalIntelligence:
             predictions: dict[str, MlPredictionRow] = {}
             for prediction in session.scalars(
                 select(MlPredictionRow)
-                .where(MlPredictionRow.signal_id.in_(signal_ids))
-                .order_by(MlPredictionRow.created_at.desc())
+                .where(
+                    MlPredictionRow.signal_id.in_(signal_ids),
+                    MlPredictionRow.prediction_kind == "ONLINE",
+                )
+                .order_by(MlPredictionRow.as_of.desc())
             ).all():
                 predictions.setdefault(prediction.signal_id, prediction)
         by_signal: dict[str, dict[str, MlOutcomeRow]] = {}
@@ -92,8 +113,6 @@ class SignalIntelligence:
             features = dict(row.features)
             score = int(features.get("radar_score", 0))
             bucket = "90+" if score >= 90 else "80-89" if score >= 80 else "70-79"
-            if score_bucket and bucket != score_bucket:
-                continue
             metrics: dict[str, object] = {}
             for horizon, outcome in by_signal.get(row.signal_id, {}).items():
                 metrics[horizon] = dict(outcome.outcome)
@@ -138,17 +157,8 @@ class SignalIntelligence:
                 "shadow_prediction": dict(prediction.predictions) if prediction else None,
                 "has_trade_plan_snapshot": isinstance(features.get("trade_plan_snapshot"), dict),
             }
-            if status and status not in {
-                row.lifecycle,
-                str(audit_payload["result_classification"]),
-            }:
-                continue
             result.append(record)
-        if database_page:
-            return result, total
-        total = len(result)
-        start_index = (selected_page - 1) * size
-        return result[start_index : start_index + size], total
+        return result, total
 
     def symbol_results(self, symbol: str) -> list[dict[str, Any]]:
         return self.records(symbol=symbol, page_size=100)[0]
@@ -418,8 +428,11 @@ class SignalIntelligence:
             prediction = (
                 session.scalar(
                     select(MlPredictionRow)
-                    .where(MlPredictionRow.signal_id == signal.signal_id)
-                    .order_by(MlPredictionRow.created_at.desc(), MlPredictionRow.id.desc())
+                    .where(
+                        MlPredictionRow.signal_id == signal.signal_id,
+                        MlPredictionRow.prediction_kind == "ONLINE",
+                    )
+                    .order_by(MlPredictionRow.as_of.desc(), MlPredictionRow.id.desc())
                     .limit(1)
                 )
                 if signal

@@ -59,6 +59,7 @@ class ExecutionOrder:
     data_quality: int
     state: ExecutionState = ExecutionState.SIGNAL_CREATED
     rejection_reason: str | None = None
+    execution_provenance: dict[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.symbol = canonical_bist_symbol(self.symbol)
@@ -102,6 +103,11 @@ class ExecutedTrade:
     net_pnl: Decimal = Decimal("0")
     equity_after: Decimal | None = None
     initial_risk: Decimal = Decimal("0")
+    requested_quantity: Decimal = Decimal("0")
+    rejected_quantity: Decimal = Decimal("0")
+    fill_reason: str = "NEXT_BAR_OPEN"
+    liquidity_constrained: bool = False
+    price_limit_state: str = "NONE"
 
 
 @dataclass(frozen=True)

@@ -5,7 +5,7 @@ from typing import Any
 
 from sqlalchemy import text
 
-from app.database.base import SessionLocal, WorkerStateRow
+from app.database.base import EventRow, SessionLocal, WorkerStateRow
 
 
 @contextmanager
@@ -61,3 +61,15 @@ def mark_job(
         state.last_failure_at = now if not success else state.last_failure_at
         state.last_processed_bar = last_bar or state.last_processed_bar
         state.detail = detail
+        session.add(
+            EventRow(
+                event="job_status",
+                created_at=now,
+                detail={
+                    "job_name": job_name,
+                    "success": success,
+                    "last_bar": last_bar.isoformat() if last_bar else None,
+                    "context": detail,
+                },
+            )
+        )

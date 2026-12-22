@@ -253,6 +253,8 @@ class UniverseRepository:
             for row in rows
         )
         return {
+            "universe_symbols": active,
+            "provider_available_symbols": available,
             "total_active_equities": active,
             "provider_available": available,
             "fresh": len(fresh & {row.symbol for row in rows}),
@@ -262,6 +264,12 @@ class UniverseRepository:
             ),
             "provider_unavailable": sum(
                 row.provider_status == "PROVIDER_UNAVAILABLE" for row in rows
+            ),
+            "temporarily_degraded": sum(
+                row.provider_status == "TEMPORARILY_DEGRADED" for row in rows
+            ),
+            "suspended_or_unknown": sum(
+                row.provider_status in {"UNKNOWN", "SUSPENDED"} for row in rows
             ),
             "limited_history": sum(
                 row.provider_status == "AVAILABLE" and bar_stats.get(row.symbol, (None, 0))[1] < 50

@@ -2,6 +2,7 @@ import logging
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from time import perf_counter
 from typing import Any
 
 import pandas as pd
@@ -31,18 +32,21 @@ class IntradayResearchService:
         self.reports = reports or ResearchRepository(session_factory)
         self.universe = UniverseRepository(session_factory)
 
-    def _frames(self) -> dict[str, pd.DataFrame]:
+    def _frames(self, now: datetime | None = None) -> dict[str, pd.DataFrame]:
+        settings = get_settings()
+        cutoff = (now or datetime.now(UTC)) - timedelta(days=settings.intraday_frame_lookback_days)
         with self.session_factory() as session:
             rows = session.scalars(
                 select(MarketBarRow)
                 .where(
                     MarketBarRow.provider_id == "yfinance-research",
                     MarketBarRow.timeframe == "15m",
+                    MarketBarRow.timestamp >= cutoff,
                 )
                 .order_by(MarketBarRow.symbol, MarketBarRow.timestamp)
             ).all()
         grouped: dict[str, list[MarketBarRow]] = defaultdict(list)
-        active = set(self.universe.active_symbols())
+        active = set(self.universe.active_symbols(available_only=True))
         for row in rows:
             if active and row.symbol not in active:
                 continue
@@ -70,10 +74,15 @@ class IntradayResearchService:
     def run(self, now: datetime | None = None) -> dict[str, object]:
         settings = get_settings()
         current = now or datetime.now(UTC)
+        started = perf_counter()
         candidates: list[dict[str, object]] = []
         stage_a_rejections: dict[str, int] = {}
         stage_b_symbols = 0
-        frames = self._frames()
+        frames = self._frames(current)
+        load_seconds = perf_counter() - started
+        fresh_symbols = 0
+        scored_symbols = 0
+        signals_created = 0
         for symbol, raw in frames.items():
             frame = completed_frame(raw, 15, current)
             if frame.empty:
@@ -87,6 +96,7 @@ class IntradayResearchService:
             ):
                 stage_a_rejections["STALE"] = stage_a_rejections.get("STALE", 0) + 1
                 continue
+            fresh_symbols += 1
             eligible, eligibility_reason = stage_a_eligible(frame)
             if not eligible:
                 stage_a_rejections[eligibility_reason] = (
@@ -94,6 +104,7 @@ class IntradayResearchService:
                 )
                 continue
             stage_b_symbols += 1
+            scored_symbols += 1
             received = current
             snapshot = scan_symbol(symbol, frame, received)
             if snapshot.radar_score >= 70:
@@ -123,6 +134,8 @@ class IntradayResearchService:
                         "trade_plan_snapshot": plan,
                     }
                 )
+                if disposition in {"SIGNAL_CREATED", "SIGNAL_UPGRADED"}:
+                    signals_created += 1
 
         action_priority = {
             "BREAKOUT_ONAYI": 0,
@@ -139,6 +152,7 @@ class IntradayResearchService:
             return action_priority.get(str(row.get("action_state")), 5), -score, str(row["symbol"])
 
         candidates.sort(key=rank)
+        universe = self.universe.summary(settings.intraday_stale_minutes)
         report: dict[str, object] = {
             "strategy_id": "radar-intraday-v1",
             "provider": "yfinance-research",
@@ -149,16 +163,32 @@ class IntradayResearchService:
                 default=None,  # type: ignore[type-var]
             ),
             "candidates": candidates,
-            "evaluated_symbols": len(frames),
+            # Backward-compatible alias: evaluated now means actually scored.
+            "evaluated_symbols": scored_symbols,
+            "universe_symbols": universe["total_active_equities"],
+            "provider_available_symbols": universe["provider_available"],
+            "frames_loaded": len(frames),
+            "fresh_symbols": fresh_symbols,
+            "scored_symbols": scored_symbols,
+            "stage_b_candidates": len(candidates),
+            "signals_created": signals_created,
+            "provider_unavailable_symbols": universe["provider_unavailable"],
+            "stale_symbols": universe["stale"],
             "stage_b_symbols": stage_b_symbols,
             "stage_a_rejections": stage_a_rejections,
+            "timing": {
+                "db_frame_load_seconds": round(load_seconds, 3),
+                "scan_and_persistence_seconds": round(perf_counter() - started - load_seconds, 3),
+                "total_seconds": round(perf_counter() - started, 3),
+                "lookback_days": settings.intraday_frame_lookback_days,
+            },
         }
         self.reports.save_report("intraday_scan", "intraday-live", report)
         return report
 
     def update_outcomes(self, now: datetime | None = None) -> int:
         current = now or datetime.now(UTC)
-        frames = self._frames()
+        frames = self._frames(current)
         updated = 0
         for signal in self.repository.signals():
             symbol = str(signal["symbol"])
@@ -199,7 +229,13 @@ def safe_intraday_cycle(completed_bar_at: datetime | None = None) -> dict[str, o
     try:
         service = IntradayResearchService()
         report = service.run()
+        from app.paper.bridge import RadarPaperBridge
+
+        paper_flow = RadarPaperBridge().process(report)
         updated = service.update_outcomes()
+        from app.research.early_detection import EarlyDetectionService
+
+        early_events = EarlyDetectionService().refresh()
         from app.adaptive.service import AdaptiveDecisionService
 
         try:
@@ -210,7 +246,11 @@ def safe_intraday_cycle(completed_bar_at: datetime | None = None) -> dict[str, o
             mark_job(
                 "adaptive_lifecycle",
                 False,
-                {"phase": "FAILED", "reason": type(adaptive_exc).__name__},
+                {
+                    "phase": "FAILED",
+                    "error_class": type(adaptive_exc).__name__,
+                    "error_message": str(adaptive_exc)[:300],
+                },
             )
             raise
         from app.research.cycle import AutonomousResearchCycle
@@ -222,13 +262,21 @@ def safe_intraday_cycle(completed_bar_at: datetime | None = None) -> dict[str, o
         if cycle_stamp is not None:
             AutonomousResearchCycle().run(cycle_stamp, datetime.now(UTC))
         log.info(
-            "intraday_scan_finished candidates=%d outcomes_updated=%d adaptive_updated=%d",
+            "intraday_scan_finished candidates=%d outcomes_updated=%d "
+            "adaptive_updated=%d early_events=%d paper_registered=%d paper_executed=%d",
             len(report["candidates"]),  # type: ignore[arg-type]
             updated,
             adaptive_updated,
+            early_events,
+            paper_flow["registered"],
+            paper_flow["executed"],
         )
         return report
     except Exception as exc:
         # Research provider/data failure must never take down the core worker/API.
-        log.warning("intraday_research_unavailable error=%s", type(exc).__name__)
+        log.exception(
+            "intraday_research_unavailable error_class=%s error_message=%s",
+            type(exc).__name__,
+            str(exc)[:300],
+        )
         return None

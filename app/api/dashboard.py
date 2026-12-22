@@ -1,9 +1,8 @@
 import logging
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import desc, func, select
 
@@ -21,6 +20,8 @@ from app.database.base import (
 )
 from app.intraday.repository import IntradayRepository
 from app.market.bist import canonical_bist_symbol
+from app.market.calendar import bist_calendar
+from app.operations.health import health_snapshot
 
 log = logging.getLogger(__name__)
 
@@ -38,8 +39,7 @@ def _radar_snapshot_id(data_timestamp: object) -> str:
 
 
 def market_open(now: datetime | None = None) -> bool:
-    local = (now or datetime.now(UTC)).astimezone(ZoneInfo("Europe/Istanbul"))
-    return local.weekday() < 5 and time(10, 0) <= local.time() <= time(18, 10)
+    return bist_calendar().market_open(now)
 
 
 def _parse_timestamp(value: object) -> datetime | None:
@@ -89,11 +89,13 @@ def dashboard_summary() -> dict[str, object]:
     with SessionLocal() as session:
         data_job = session.get(WorkerStateRow, "intraday_data_update")
         scan_job = session.get(WorkerStateRow, "intraday_radar_scan")
+    operational_health = health_snapshot()
+    health_components = operational_health["subsystems"]
+    assert isinstance(health_components, dict)
     return {
         "provider": "Yahoo Finance via yfinance",
-        "provider_health": (
-            "RESEARCH_ONLY" if data_job is None or data_job.status == "HEALTHY" else "DEGRADED"
-        ),
+        "provider_health": health_components["provider"]["status"],
+        "system_health": operational_health["overall_status"],
         "paper_mode": True,
         "research_only": True,
         "market_open": market_open(),
@@ -371,8 +373,13 @@ def system_overview() -> dict[str, object]:
         jobs = session.scalars(select(WorkerStateRow)).all()
         notifications = session.scalar(select(func.count()).select_from(NotificationEventRow)) or 0
         outcomes = session.scalar(select(func.count()).select_from(MlOutcomeRow)) or 0
+    operational = health_snapshot()
+    subsystems = operational["subsystems"]
+    assert isinstance(subsystems, dict)
     return {
-        "database": "HEALTHY",
+        "database": subsystems["database"]["status"],
+        "overall_status": operational["overall_status"],
+        "subsystems": subsystems,
         "worker_jobs": [
             {
                 "job_name": row.job_name,

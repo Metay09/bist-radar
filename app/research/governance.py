@@ -30,6 +30,7 @@ from app.database.base import (
     WeeklyResearchReportRow,
     WorkerStateRow,
 )
+from app.market.calendar import SessionKind, bist_calendar
 from app.ml.research_lab import FEATURE_MANIFEST, FEATURE_SCHEMA_VERSION, data_hash
 
 ISTANBUL = ZoneInfo("Europe/Istanbul")
@@ -389,7 +390,19 @@ class EvidenceRepository:
         totals = [(row.persist_time - row.bar_close_time).total_seconds() for row in rows]
         sessions = {row.bar_close_time.astimezone(ISTANBUL).date() for row in rows}
         symbols = {row.symbol for row in rows}
-        expected = max(1, len(sessions) * len(symbols) * 96)
+        calendar = bist_calendar()
+        expected_slots = 0
+        calendar_unknown_sessions = 0
+        for day in sessions:
+            market_session = calendar.session(day)
+            if market_session.kind == SessionKind.UNKNOWN:
+                calendar_unknown_sessions += 1
+                continue
+            if market_session.opens_at is not None and market_session.closes_at is not None:
+                expected_slots += int(
+                    (market_session.closes_at - market_session.opens_at).total_seconds() // 300
+                )
+        expected = max(1, expected_slots * len(symbols))
         completeness = min(1.0, len(rows) / expected)
         p95 = float(np.percentile(latencies, 95)) if latencies else None
         if not rows:
@@ -416,6 +429,8 @@ class EvidenceRepository:
             "sessions": len(sessions),
             "symbols": len(symbols),
             "coverage": completeness,
+            "calendar_id": calendar.calendar_id,
+            "calendar_unknown_sessions": calendar_unknown_sessions,
             "missing": max(0, expected - len(rows)),
             "provider_latency_seconds": {
                 f"p{q}": percentile(latencies, q) for q in (50, 90, 95, 99)
@@ -559,7 +574,9 @@ class EvidenceRepository:
             }
             predictions: dict[str, MlPredictionRow] = {}
             for row in session.scalars(
-                select(MlPredictionRow).order_by(MlPredictionRow.created_at.desc())
+                select(MlPredictionRow)
+                .where(MlPredictionRow.prediction_kind == "ONLINE")
+                .order_by(MlPredictionRow.as_of.asc())
             ).all():
                 predictions.setdefault(row.signal_id, row)
         grouped: dict[str, list[tuple[ResearchLabelRow, dict[str, object]]]] = {
@@ -568,6 +585,12 @@ class EvidenceRepository:
         for label in labels:
             signal, prediction = signals.get(label.signal_id), predictions.get(label.signal_id)
             if signal is None or prediction is None:
+                continue
+            if (
+                prediction.training_cutoff is None
+                or prediction.training_cutoff >= signal.signal_time
+                or prediction.as_of >= label.terminal_at
+            ):
                 continue
             radar_score = signal.features.get("radar_score")
             ml_score = prediction.predictions.get("entry_probability")
@@ -599,15 +622,25 @@ class EvidenceRepository:
     def abstention_evidence(self) -> dict[str, object]:
         with self.session_factory() as session:
             labels = {row.signal_id: row for row in session.scalars(select(ResearchLabelRow)).all()}
+            signals = {
+                row.signal_id: row for row in session.scalars(select(MlFeatureSnapshotRow)).all()
+            }
             predictions: dict[str, MlPredictionRow] = {}
             for row in session.scalars(
-                select(MlPredictionRow).order_by(MlPredictionRow.created_at.desc())
+                select(MlPredictionRow)
+                .where(MlPredictionRow.prediction_kind == "ONLINE")
+                .order_by(MlPredictionRow.as_of.asc())
             ).all():
                 predictions.setdefault(row.signal_id, row)
         paired = [
             (labels[signal_id], prediction.predictions)
             for signal_id, prediction in predictions.items()
-            if signal_id in labels and labels[signal_id].cost_adjusted_r is not None
+            if signal_id in labels
+            and labels[signal_id].cost_adjusted_r is not None
+            and prediction.training_cutoff is not None
+            and signal_id in signals
+            and prediction.training_cutoff < signals[signal_id].signal_time
+            and prediction.as_of < labels[signal_id].terminal_at
         ]
         radar = [float(row.cost_adjusted_r) for row, _ in paired if row.cost_adjusted_r is not None]
         traded = [

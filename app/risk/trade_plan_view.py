@@ -7,10 +7,27 @@ from app.risk.engine import calculate_stop, position_size
 
 D = Decimal
 log = logging.getLogger(__name__)
+TRADE_PLAN_POLICY_VERSION = "trade-plan-v2-breakout-inverse"
+BREAKOUT_DISTANCE_UNIT = "PERCENTAGE_POINTS"
 
 
 def _decimal(value: object) -> Decimal:
     return D(str(value))
+
+
+def prior_high_from_breakout_distance_percentage_points(
+    price: Decimal, breakout_distance_percentage_points: Decimal
+) -> Decimal:
+    """Invert ``(price / prior_high - 1) * 100`` without changing units.
+
+    The public Radar payload uses percentage points: ``2`` means 2%, while
+    ``0.02`` means 0.02%.  Keeping this conversion named prevents a ratio
+    (0.02 == 2%) from being passed accidentally.
+    """
+    distance_ratio = D("1") + breakout_distance_percentage_points / D("100")
+    if distance_ratio <= 0:
+        raise ValueError("breakout distance implies a non-positive prior high")
+    return price / distance_ratio
 
 
 def build_research_trade_plan(
@@ -39,6 +56,8 @@ def build_research_trade_plan(
         "research_only": True,
         "status": "GECERSIZ",
         "explanation": [],
+        "plan_policy_version": TRADE_PLAN_POLICY_VERSION,
+        "breakout_distance_unit": BREAKOUT_DISTANCE_UNIT,
     }
     try:
         raw_reference = _decimal(candidate["price"])
@@ -48,7 +67,9 @@ def build_research_trade_plan(
         if reference <= 0 or atr <= 0:
             raise ValueError("positive price and ATR required")
         breakout_distance = _decimal(candidate.get("breakout_distance", 0))
-        breakout = reference * (D("1") + breakout_distance / D("100"))
+        breakout = prior_high_from_breakout_distance_percentage_points(
+            raw_reference, breakout_distance
+        )
         raw_breakout = breakout
         zone_low = round_to_tick(breakout - atr * D("0.25"), TickDirection.FLOOR)
         zone_high = round_to_tick(breakout + atr * D("0.10"), TickDirection.CEIL)

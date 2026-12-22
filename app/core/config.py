@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     intraday_signal_cooldown_minutes: int = 60
     intraday_signal_upgrade_points: int = 5
     intraday_stale_minutes: int = 45
+    intraday_frame_lookback_days: int = 45
+    paper_max_participation_rate: float = 0.10
+    storage_destructive_purge_enabled: bool = False
+    storage_backfill_prediction_retention_days: int = 365
+    storage_online_prediction_retention_days: int | None = None
     ml_mode: Literal["shadow"] = "shadow"
     allow_ml_to_change_radar: bool = False
     ml_training_threshold: int = 200

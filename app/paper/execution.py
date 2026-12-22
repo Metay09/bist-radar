@@ -26,6 +26,28 @@ class ExecutionConfig:
     slippage_bps: Decimal = D("5")
     ambiguity_policy: IntrabarPolicy = IntrabarPolicy.STOP_FIRST
     reject_corporate_actions: bool = True
+    max_participation_rate: Decimal = D("0.10")
+    price_limit_percent: Decimal = D("10")
+
+
+def _locked_limit_state(
+    previous_close: Decimal | None,
+    open_price: Decimal,
+    high: Decimal | None,
+    low: Decimal | None,
+    close: Decimal | None,
+    limit_percent: Decimal,
+) -> str:
+    if previous_close is None or any(value is None for value in (high, low, close)):
+        return "UNKNOWN"
+    upper = round_to_tick(previous_close * (1 + limit_percent / 100), TickDirection.FLOOR)
+    lower = round_to_tick(previous_close * (1 - limit_percent / 100), TickDirection.CEIL)
+    prices = (open_price, high, low, close)
+    if all(value == upper for value in prices if value is not None):
+        return "LOCKED_UPPER"
+    if all(value == lower for value in prices if value is not None):
+        return "LOCKED_LOWER"
+    return "NONE"
 
 
 class PaperExecutionEngine:
@@ -39,7 +61,39 @@ class PaperExecutionEngine:
         open_price: Decimal,
         equity: Decimal,
         open_trades: list[ExecutedTrade],
+        *,
+        volume: Decimal | None = None,
+        previous_close: Decimal | None = None,
+        high: Decimal | None = None,
+        low: Decimal | None = None,
+        close: Decimal | None = None,
+        suspended: bool = False,
     ) -> ExecutedTrade | None:
+        state = _locked_limit_state(
+            previous_close,
+            open_price,
+            high,
+            low,
+            close,
+            self.config.price_limit_percent,
+        )
+        order.execution_provenance = {
+            "requested_at": order.signal_time,
+            "eligible_bar": timestamp,
+            "requested_price": order.expected_entry,
+            "price_limit_state": state,
+            "max_participation_rate": self.config.max_participation_rate,
+        }
+        if suspended or volume is not None and volume <= 0:
+            order.transition(ExecutionState.REJECTED)
+            order.rejection_reason = "NO_FILL_SUSPENDED_OR_NO_SESSION_VOLUME"
+            order.execution_provenance["no_fill_reason"] = order.rejection_reason
+            return None
+        if state == "LOCKED_UPPER":
+            order.transition(ExecutionState.REJECTED)
+            order.rejection_reason = "NO_FILL_LOCKED_UPPER_LIMIT"
+            order.execution_provenance["no_fill_reason"] = order.rejection_reason
+            return None
         gap = abs(open_price / order.expected_entry - 1) * 100
         if gap > self.config.max_entry_gap_percent:
             order.transition(ExecutionState.REJECTED)
@@ -51,13 +105,18 @@ class PaperExecutionEngine:
             return None
         current_risk = sum(t.initial_risk for t in open_trades)
         budget = equity * self.config.max_total_open_risk_percent / 100
-        quantity = position_size(
+        requested_quantity = position_size(
             equity,
             open_price,
             order.stop,
             self.config.risk_percent,
             self.config.max_position_percent,
         )
+        quantity = requested_quantity
+        if volume is not None:
+            quantity = min(
+                quantity, (volume * self.config.max_participation_rate).to_integral_value()
+            )
         planned_risk = quantity * (open_price - order.stop)
         if quantity <= 0 or current_risk + planned_risk > budget:
             order.transition(ExecutionState.REJECTED)
@@ -67,6 +126,18 @@ class PaperExecutionEngine:
             open_price * (1 + self.config.slippage_bps / D("10000")), TickDirection.CEIL
         )
         order.transition(ExecutionState.OPEN)
+        rejected_quantity = requested_quantity - quantity
+        order.execution_provenance.update(
+            {
+                "fill_price": fill,
+                "fill_qty": quantity,
+                "rejected_qty": rejected_quantity,
+                "fill_reason": "NEXT_BAR_OPEN_PARTIAL"
+                if rejected_quantity > 0
+                else "NEXT_BAR_OPEN",
+                "slippage": (fill - open_price) * quantity,
+            }
+        )
         return ExecutedTrade(
             order.signal_id,
             str(uuid4()),
@@ -85,6 +156,11 @@ class PaperExecutionEngine:
             "NEXT_BAR_OPEN",
             initial_risk=quantity * (fill - order.stop),
             slippage=(fill - open_price) * quantity,
+            requested_quantity=requested_quantity,
+            rejected_quantity=rejected_quantity,
+            fill_reason=str(order.execution_provenance["fill_reason"]),
+            liquidity_constrained=rejected_quantity > 0,
+            price_limit_state=state,
         )
 
     def evaluate_exit(
@@ -95,8 +171,23 @@ class PaperExecutionEngine:
         high: Decimal,
         low: Decimal,
         equity: Decimal,
+        *,
+        volume: Decimal | None = None,
+        previous_close: Decimal | None = None,
+        close: Decimal | None = None,
+        suspended: bool = False,
     ) -> Decimal:
         if trade.state != ExecutionState.OPEN:
+            return equity
+        state = _locked_limit_state(
+            previous_close,
+            open_price,
+            high,
+            low,
+            close,
+            self.config.price_limit_percent,
+        )
+        if suspended or volume is not None and volume <= 0 or state == "LOCKED_LOWER":
             return equity
         reason: str | None = None
         raw_fill: Decimal | None = None

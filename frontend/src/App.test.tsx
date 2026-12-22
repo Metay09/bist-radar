@@ -270,6 +270,31 @@ describe("dashboard UX", () => {
     expect(document.querySelector(".history-card")).toBeInTheDocument();
     expect(screen.getByText(/Sonucu bekleniyor/)).toBeInTheDocument();
   });
+  it("sends history score and grouped active filters immediately", async () => {
+    localStorage.setItem("bist-radar-tour-seen", "1");
+    render(
+      <MemoryRouter initialEntries={["/signals"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    await screen.findByRole("heading", { name: "Sinyal Takibi" });
+
+    fireEvent.click(screen.getByRole("button", { name: "90+" }));
+    await waitFor(() =>
+      expect(vi.mocked(fetch)).toHaveBeenCalledWith(
+        "/api/signals/history?score_bucket=90%2B",
+        { signal: undefined },
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Aktif" }));
+    await waitFor(() =>
+      expect(vi.mocked(fetch)).toHaveBeenCalledWith(
+        "/api/signals/history?score_bucket=90%2B&status=ENTRY_ACTIVE",
+        { signal: undefined },
+      ),
+    );
+  });
   it("shows entry-aware execution and shadow probabilities", async () => {
     localStorage.setItem("bist-radar-tour-seen", "1");
     vi.stubGlobal(

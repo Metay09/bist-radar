@@ -127,6 +127,7 @@ def test_signal_read_models_filters_analytics_and_shadow() -> None:
     assert total == 1 and rows[0]["audit"]["target1_hit_minutes"] == 300
     assert intelligence.records(day=datetime(2020, 1, 1).date())[1] == 0
     assert intelligence.records(status="H1_SUCCESS")[1] == 1
+    assert intelligence.records(status="ENTRY_ACTIVE")[1] == 0
     assert intelligence.symbol_results("ASELS")
     assert intelligence.daily()[0]["total"] == 3
     assert len(intelligence.analytics("score")) == 3
@@ -136,6 +137,27 @@ def test_signal_read_models_filters_analytics_and_shadow() -> None:
     assert status["observations"] == 2
     assert status["allow_ml_to_change_radar"] is False
     assert intelligence.shadow_status("MISSING")["reasons"]
+
+
+def test_signal_filters_are_applied_before_database_pagination() -> None:
+    factory = database()
+    seed(factory, 6)
+    intelligence = SignalIntelligence(factory)
+
+    rows, total = intelligence.records(score_bucket="90+", page_size=1)
+    assert total == 4
+    assert len(rows) == 1
+    assert rows[0]["radar_score"] >= 90
+
+    with factory.begin() as session:
+        session.get(SignalAuditRow, "s-0").result_classification = "H1_ACTIVE"
+        session.get(SignalAuditRow, "s-1").result_classification = "H2_ACTIVE"
+    rows, total = intelligence.records(status="ENTRY_ACTIVE")
+    assert total == 2
+    assert {row["audit"]["result_classification"] for row in rows} == {
+        "H1_ACTIVE",
+        "H2_ACTIVE",
+    }
 
 
 def test_latest_shadow_prediction_matches_latest_signal_without_changing_radar() -> None:
@@ -157,18 +179,27 @@ def test_latest_shadow_prediction_matches_latest_signal_without_changing_radar()
                     signal_id="s-0",
                     model_id="shadow-v2",
                     created_at=now + timedelta(minutes=10),
+                    as_of=now + timedelta(minutes=10),
+                    training_cutoff=datetime(2026, 8, 13, 6, tzinfo=UTC),
+                    prediction_kind="ONLINE",
                     predictions={"entry_probability": 0.99},
                 ),
                 MlPredictionRow(
                     signal_id="s-1",
                     model_id="shadow-v1",
                     created_at=now,
+                    as_of=now,
+                    training_cutoff=datetime(2026, 8, 13, 6, tzinfo=UTC),
+                    prediction_kind="ONLINE",
                     predictions={"entry_probability": 0.6},
                 ),
                 MlPredictionRow(
                     signal_id="s-1",
                     model_id="shadow-v2",
                     created_at=now + timedelta(minutes=5),
+                    as_of=now + timedelta(minutes=5),
+                    training_cutoff=datetime(2026, 8, 13, 6, tzinfo=UTC),
+                    prediction_kind="ONLINE",
                     predictions={
                         "entry_probability": 0.8,
                         "head_quality": {"entry": {"display": "PROBABILITY"}},
@@ -207,8 +238,28 @@ def test_training_threshold_trigger_and_persistence(monkeypatch) -> None:  # typ
     seed(factory, 1)
     assert training.run_shadow_training() is True
     assert training.run_shadow_training() is False
+    with factory.begin() as session:
+        late = datetime(2026, 8, 15, 7, tzinfo=UTC)
+        session.add(
+            MlFeatureSnapshotRow(
+                signal_id="late-online",
+                symbol="ASELS",
+                timeframe="15m",
+                signal_time=late,
+                lifecycle="OUTCOME_PENDING",
+                feature_schema_version="v1",
+                features={"signal_id": "late-online", "timestamp": late.isoformat()},
+            )
+        )
+    assert training.run_shadow_training(allow_training=False) is False
     with factory() as session:
         assert session.query(training.MlDatasetRow).count() == 1
         assert session.query(training.MlModelRow).count() == 1
         assert session.query(training.MlEvaluationRow).count() == 1
+        predictions = session.query(training.MlPredictionRow).all()
+        assert {row.prediction_kind for row in predictions} <= {"ONLINE", "BACKFILL"}
+        assert all(row.as_of is not None for row in predictions)
+        online = session.query(training.MlPredictionRow).filter_by(signal_id="late-online").one()
+        assert online.prediction_kind == "ONLINE"
+        assert online.training_cutoff is not None
     assert events

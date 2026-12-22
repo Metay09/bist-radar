@@ -1,5 +1,4 @@
 import logging
-import shutil
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -49,8 +48,11 @@ from app.ml.registry import freeze_champion
 from app.ml.research_lab import champion_manifest
 from app.models.domain import SignalClass
 from app.notifications.telegram import DISCLAIMER
+from app.operations.health import health_snapshot
+from app.operations.storage import storage_projection
 from app.paper.ledger import PaperLedger
 from app.paper.repository import PaperTradeRepository
+from app.research.early_detection import EarlyDetectionService
 from app.research.governance import EvidenceRepository
 from app.universe.service import UniverseRepository
 
@@ -157,14 +159,16 @@ def last_worker_scan() -> object | None:
 
 @app.get("/health")
 def health() -> dict[str, object]:
-    usage = shutil.disk_usage(".")
-    return {
-        "status": "healthy",
-        "database": "ok" if database_ok() else "down",
-        "provider": "fixture",
-        "worker": "ok" if last_worker_scan() else "awaiting_first_scan",
+    snapshot = health_snapshot()
+    overall = str(snapshot["overall_status"])
+    subsystems = snapshot["subsystems"]
+    assert isinstance(subsystems, dict)
+    return snapshot | {
+        "status": overall.lower(),
+        "database": "ok" if subsystems["database"]["status"] == "HEALTHY" else "down",
+        "provider": "yfinance-research",
+        "worker": str(subsystems["worker"]["status"]).lower(),
         "telegram": "mock" if not settings.telegram_bot_token else "configured",
-        "disk_free_percent": round(usage.free / usage.total * 100, 2),
         "trading_mode": settings.trading_mode,
         "live_trading": LIVE_TRADING,
         "disclaimer": DISCLAIMER,
@@ -173,7 +177,23 @@ def health() -> dict[str, object]:
 
 @app.get("/ready")
 def ready() -> dict[str, bool]:
-    return {"ready": database_ok()}
+    snapshot = health_snapshot()
+    subsystems = snapshot["subsystems"]
+    assert isinstance(subsystems, dict)
+    return {
+        "ready": subsystems["database"]["status"] == "HEALTHY",
+        "degraded": snapshot["overall_status"] != "HEALTHY",
+    }
+
+
+@app.get("/operations/storage")
+def operations_storage() -> dict[str, object]:
+    return storage_projection()
+
+
+@app.get("/research/early-detection")
+def research_early_detection() -> dict[str, object]:
+    return EarlyDetectionService().report()
 
 
 @app.get("/symbols")

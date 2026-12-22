@@ -187,8 +187,21 @@ def run() -> None:
                         mark_job("autonomous_market_scan", True, {"evaluated_symbols": evaluated})
                         log.info("market_scan_finished evaluated_symbols=%d", evaluated)
                     except Exception as exc:
-                        mark_job("autonomous_market_scan", False, {"error": type(exc).__name__})
-                        log.warning("autonomous_cycle_failed error=%s", type(exc).__name__)
+                        context = {
+                            "error_class": type(exc).__name__,
+                            "error_message": str(exc)[:300],
+                            "job_id": "autonomous_market_scan",
+                            "retryable": type(exc).__name__
+                            in {"ProviderRateLimitError", "RetryableProviderError", "TimeoutError"},
+                            "rate_limited": type(exc).__name__ == "ProviderRateLimitError",
+                        }
+                        mark_job("autonomous_market_scan", False, context)
+                        log.exception(
+                            "autonomous_cycle_failed job_id=%s error_class=%s error_message=%s",
+                            "autonomous_market_scan",
+                            type(exc).__name__,
+                            str(exc)[:300],
+                        )
             # Provider-friendly: run after a 15m boundary plus a small availability buffer.
             completed_at = datetime.now(UTC)
             local = completed_at.astimezone(ZoneInfo("Europe/Istanbul"))

@@ -24,6 +24,7 @@ services:
       ML_MODE: shadow
       ALLOW_ML_TO_CHANGE_RADAR: "false"
       AUTO_PROMOTION: "false"
+      DATA_ENVIRONMENT: research
     ports: ["127.0.0.1:${API_PORT:-8765}:8765"]
     depends_on:
       bist-radar-db: {condition: service_healthy}
@@ -45,6 +46,7 @@ services:
       ML_MODE: shadow
       ALLOW_ML_TO_CHANGE_RADAR: "false"
       AUTO_PROMOTION: "false"
+      DATA_ENVIRONMENT: research
     depends_on:
       bist-radar-db: {condition: service_healthy}
     networks: [bist-radar-network]
@@ -59,6 +61,7 @@ services:
       ML_MODE: shadow
       ALLOW_ML_TO_CHANGE_RADAR: "false"
       AUTO_PROMOTION: "false"
+      DATA_ENVIRONMENT: research
     depends_on:
       bist-radar-db: {condition: service_healthy}
       bist-radar-migrate: {condition: service_completed_successfully}

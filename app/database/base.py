@@ -99,6 +99,7 @@ class MarketBarRow(Base):
             "timestamp",
             unique=True,
         ),
+        Index("ix_market_bars_timeframe_timestamp", "timeframe", "timestamp"),
     )
 
 
@@ -139,6 +140,21 @@ class PaperTradeRow(Base):
             "portfolio_id", "strategy_id", "active_symbol", name="uq_paper_trade_scope_active"
         ),
     )
+
+
+class PaperExecutionEventRow(Base):
+    __tablename__ = "paper_execution_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    execution_id: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    signal_id: Mapped[str] = mapped_column(String(120), index=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    source: Mapped[str] = mapped_column(String(32), index=True)
+    policy_version: Mapped[str] = mapped_column(String(48))
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    eligible_bar: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(30), index=True)
+    provenance: Mapped[dict[str, object]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class ReplayRunRow(Base):
@@ -339,8 +355,18 @@ class MlPredictionRow(Base):
     signal_id: Mapped[str] = mapped_column(String(120), index=True)
     model_id: Mapped[str] = mapped_column(String(80))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    as_of: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), index=True
+    )
+    training_cutoff: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    prediction_kind: Mapped[str] = mapped_column(String(24), default="LEGACY_BACKFILL", index=True)
     predictions: Mapped[dict[str, object]] = mapped_column(JSON)
-    __table_args__ = (UniqueConstraint("signal_id", "model_id", name="uq_ml_prediction"),)
+    __table_args__ = (
+        UniqueConstraint("signal_id", "model_id", name="uq_ml_prediction"),
+        Index("ix_ml_prediction_kind_as_of", "prediction_kind", "as_of"),
+    )
 
 
 class MlEvaluationRow(Base):
@@ -395,6 +421,34 @@ class DataFreshnessObservationRow(Base):
             "provider_id", "symbol", "timeframe", "bar_close_time", name="uq_freshness_bar"
         ),
     )
+
+
+class EarlyDetectionEventRow(Base):
+    __tablename__ = "early_detection_events"
+    event_id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    threshold_percent: Mapped[float] = mapped_column(Float)
+    market_event_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    bar_close: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    provider_available_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    persisted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    first_radar_signal_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    classification: Mapped[str] = mapped_column(String(32), index=True)
+    provenance: Mapped[dict[str, object]] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class StoragePolicyRunRow(Base):
+    __tablename__ = "storage_policy_runs"
+    run_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    policy_version: Mapped[str] = mapped_column(String(40))
+    destructive: Mapped[bool] = mapped_column(Boolean, default=False)
+    metrics: Mapped[dict[str, object]] = mapped_column(JSON)
 
 
 class MlExperimentRow(Base):

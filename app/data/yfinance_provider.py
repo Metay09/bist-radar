@@ -1,3 +1,5 @@
+import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -20,6 +22,7 @@ from app.data.readiness import retry_delay
 from app.data.research import ResearchCache, SymbolQuality
 
 Downloader = Callable[..., pd.DataFrame]
+log = logging.getLogger(__name__)
 
 
 class ResearchProviderError(RuntimeError):
@@ -28,6 +31,21 @@ class ResearchProviderError(RuntimeError):
 
 class SymbolDataUnavailable(ResearchProviderError):
     pass
+
+
+class ProviderRateLimitError(ResearchProviderError):
+    pass
+
+
+class RetryableProviderError(ResearchProviderError):
+    pass
+
+
+def _safe_error(exc: Exception | None) -> str:
+    if exc is None:
+        return "unknown provider error"
+    message = re.sub(r"(?i)(token|key|secret|password)=([^&\s]+)", r"\1=<redacted>", str(exc))
+    return f"{type(exc).__name__}: {message[:300]}"
 
 
 @dataclass(frozen=True)
@@ -122,7 +140,19 @@ class YFinanceResearchProvider:
                 last_error = exc
                 if attempt + 1 < self.attempts:
                     sleep(retry_delay(attempt))
-        raise ResearchProviderError(type(last_error).__name__) from last_error
+        safe = _safe_error(last_error)
+        log.warning(
+            "provider_fetch_failed provider=%s vendor=%s interval=%s "
+            "error_class=%s error_message=%s",
+            self.metadata.provider_id,
+            vendor,
+            interval,
+            type(last_error).__name__ if last_error else "Unknown",
+            safe,
+        )
+        if "429" in safe or "rate limit" in safe.lower() or "too many requests" in safe.lower():
+            raise ProviderRateLimitError(safe) from last_error
+        raise RetryableProviderError(type(last_error).__name__) from last_error
 
     @staticmethod
     def _flatten(frame: pd.DataFrame, vendor: str) -> pd.DataFrame:
