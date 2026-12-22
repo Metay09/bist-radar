@@ -41,6 +41,7 @@ class PaperTradeRepository:
             row.fees,
             row.slippage,
             row.net_return,
+            "CLOSED" if row.exit_time else "OPEN" if row.active_symbol else "UNVERIFIABLE",
         )
 
     def list(

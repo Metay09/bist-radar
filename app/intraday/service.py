@@ -190,7 +190,7 @@ class IntradayResearchService:
         frames = self._frames(current)
         updated = 0
         cutoff = current - timedelta(days=get_settings().intraday_frame_lookback_days)
-        for signal in self.repository.signals(since=cutoff):
+        for signal in self.repository.signals(since=cutoff, unfinished_only=True):
             symbol = str(signal["symbol"])
             if symbol not in frames:
                 continue
@@ -232,6 +232,16 @@ def safe_intraday_cycle(completed_bar_at: datetime | None = None) -> dict[str, o
     try:
         service = IntradayResearchService()
         report = service.run()
+        from app.operations.jobs import mark_job
+
+        stamp = report.get("data_timestamp")
+        candidates = report.get("candidates")
+        mark_job(
+            "intraday_radar_scan",
+            True,
+            {"candidates": len(candidates) if isinstance(candidates, list) else 0},
+            stamp if isinstance(stamp, datetime) else None,
+        )
         from app.paper.bridge import RadarPaperBridge
 
         paper_flow = RadarPaperBridge().process(report)
@@ -244,8 +254,6 @@ def safe_intraday_cycle(completed_bar_at: datetime | None = None) -> dict[str, o
         try:
             adaptive_updated = AdaptiveDecisionService().update()
         except Exception as adaptive_exc:
-            from app.operations.jobs import mark_job
-
             mark_job(
                 "adaptive_lifecycle",
                 False,

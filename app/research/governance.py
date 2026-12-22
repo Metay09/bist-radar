@@ -589,32 +589,46 @@ class EvidenceRepository:
             "abstention_research": self.abstention_evidence(),
         }
 
-    def disagreement_matrix(self) -> dict[str, dict[str, object]]:
+    def _evidence_pairs(
+        self,
+    ) -> list[tuple[ResearchLabelRow, MlFeatureSnapshotRow, MlPredictionRow]]:
+        # Rank in SQL, not in Python: only the first genuinely online prediction
+        # of each signal is eligible. Filter after ranking to preserve causality.
+        ranked = (
+            select(
+                MlPredictionRow.id.label("prediction_id"),
+                func.row_number()
+                .over(
+                    partition_by=MlPredictionRow.signal_id,
+                    order_by=(MlPredictionRow.as_of, MlPredictionRow.id),
+                )
+                .label("ordinal"),
+            )
+            .where(MlPredictionRow.prediction_kind == "ONLINE")
+            .subquery()
+        )
         with self.session_factory() as session:
-            labels = session.scalars(select(ResearchLabelRow)).all()
-            signals = {
-                row.signal_id: row for row in session.scalars(select(MlFeatureSnapshotRow)).all()
-            }
-            predictions: dict[str, MlPredictionRow] = {}
-            for row in session.scalars(
-                select(MlPredictionRow)
-                .where(MlPredictionRow.prediction_kind == "ONLINE")
-                .order_by(MlPredictionRow.as_of.asc())
-            ).all():
-                predictions.setdefault(row.signal_id, row)
+            rows = session.execute(
+                select(ResearchLabelRow, MlFeatureSnapshotRow, MlPredictionRow)
+                .join(
+                    MlFeatureSnapshotRow,
+                    MlFeatureSnapshotRow.signal_id == ResearchLabelRow.signal_id,
+                )
+                .join(MlPredictionRow, MlPredictionRow.signal_id == ResearchLabelRow.signal_id)
+                .join(ranked, ranked.c.prediction_id == MlPredictionRow.id)
+                .where(
+                    ranked.c.ordinal == 1,
+                    MlPredictionRow.training_cutoff < MlFeatureSnapshotRow.signal_time,
+                    MlPredictionRow.as_of < ResearchLabelRow.terminal_at,
+                )
+            )
+            return [(label, signal, prediction) for label, signal, prediction in rows]
+
+    def disagreement_matrix(self) -> dict[str, dict[str, object]]:
         grouped: dict[str, list[tuple[ResearchLabelRow, dict[str, object]]]] = {
             f"RADAR_{radar}_ML_{ml}": [] for radar in ("HIGH", "LOW") for ml in ("HIGH", "LOW")
         }
-        for label in labels:
-            signal, prediction = signals.get(label.signal_id), predictions.get(label.signal_id)
-            if signal is None or prediction is None:
-                continue
-            if (
-                prediction.training_cutoff is None
-                or prediction.training_cutoff >= signal.signal_time
-                or prediction.as_of >= label.terminal_at
-            ):
-                continue
+        for label, signal, prediction in self._evidence_pairs():
             radar_score = signal.features.get("radar_score")
             ml_score = prediction.predictions.get("entry_probability")
             if not isinstance(radar_score, (int, float)) or not isinstance(ml_score, (int, float)):
@@ -643,27 +657,10 @@ class EvidenceRepository:
         return output
 
     def abstention_evidence(self) -> dict[str, object]:
-        with self.session_factory() as session:
-            labels = {row.signal_id: row for row in session.scalars(select(ResearchLabelRow)).all()}
-            signals = {
-                row.signal_id: row for row in session.scalars(select(MlFeatureSnapshotRow)).all()
-            }
-            predictions: dict[str, MlPredictionRow] = {}
-            for row in session.scalars(
-                select(MlPredictionRow)
-                .where(MlPredictionRow.prediction_kind == "ONLINE")
-                .order_by(MlPredictionRow.as_of.asc())
-            ).all():
-                predictions.setdefault(row.signal_id, row)
         paired = [
-            (labels[signal_id], prediction.predictions)
-            for signal_id, prediction in predictions.items()
-            if signal_id in labels
-            and labels[signal_id].cost_adjusted_r is not None
-            and prediction.training_cutoff is not None
-            and signal_id in signals
-            and prediction.training_cutoff < signals[signal_id].signal_time
-            and prediction.as_of < labels[signal_id].terminal_at
+            (label, prediction.predictions)
+            for label, _, prediction in self._evidence_pairs()
+            if label.cost_adjusted_r is not None
         ]
         radar = [float(row.cost_adjusted_r) for row, _ in paired if row.cost_adjusted_r is not None]
         traded = [

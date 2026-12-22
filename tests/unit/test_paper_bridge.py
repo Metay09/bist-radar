@@ -184,3 +184,44 @@ def test_paper_exit_replays_completed_bar_without_inventing_missing_history() ->
         assert closed.active_symbol is None and closed.net_return < 0
         assert closed.slippage >= Decimal("1")
         assert missing is not None and missing.exit_time is None
+
+
+def test_unrecoverable_positions_are_archived_without_fabricating_exit() -> None:
+    from decimal import Decimal
+
+    from app.paper.repository import PaperTradeRepository
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    entry = datetime(2026, 8, 24, 10, tzinfo=UTC)
+    with sessions.begin() as session:
+        for symbol, target in (("ASELS", "105"), ("THYAO", "99")):
+            session.add(
+                PaperTradeRow(
+                    trade_id=symbol,
+                    symbol=symbol,
+                    portfolio_id="paper-default",
+                    strategy_id="radar-intraday-v1",
+                    active_symbol=symbol,
+                    signal_time=entry - timedelta(minutes=15),
+                    entry_time=entry,
+                    entry_price=Decimal("100"),
+                    position_size=Decimal("10"),
+                    stop_price=Decimal("97"),
+                    target_1=Decimal(target),
+                    target_2=Decimal("110"),
+                )
+            )
+    bridge = RadarPaperBridge(sessions)
+    now = entry + timedelta(days=90)
+    bridge.process({"candidates": []}, now)
+    bridge.process({"candidates": []}, now)
+    rows = PaperTradeRepository(sessions).list("paper-default", "radar-intraday-v1")
+    assert len(rows) == 2
+    assert all(row.status == "UNVERIFIABLE" and row.exit_time is None for row in rows)
+    assert {row.exit_reason for row in rows} == {
+        "UNVERIFIABLE_INVALID_LEVELS",
+        "UNVERIFIABLE_HISTORY_GAP",
+    }
+    assert PaperTradeRepository(sessions).performance()["number_of_trades"] == 0

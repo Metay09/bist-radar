@@ -1630,6 +1630,7 @@ function Portfolio({ embedded = false }: { embedded?: boolean }) {
             ["Gerçekleşen K/Z", d.realized_pnl],
             ["Açık Pozisyon", d.open_positions],
             ["Kapalı İşlem", d.closed_trades],
+            ["Doğrulanamayan", d.unverifiable_trades ?? 0],
             ["Güncel Portföy", d.mtm_equity ?? "Veri yok"],
           ].map(([a, b]) => (
             <article key={String(a)}>
@@ -1641,11 +1642,15 @@ function Portfolio({ embedded = false }: { embedded?: boolean }) {
       )}
       <TradeSection
         title="Açık Pozisyonlar"
-        rows={rows.filter((x) => !x.exit_time)}
+        rows={rows.filter((x) => !x.exit_time && x.status !== "UNVERIFIABLE")}
       />
       <TradeSection
         title="Kapalı İşlemler"
         rows={rows.filter((x) => Boolean(x.exit_time))}
+      />
+      <TradeSection
+        title="Doğrulanamayan İşlemler"
+        rows={rows.filter((x) => x.status === "UNVERIFIABLE")}
       />
     </>
   );
@@ -1656,7 +1661,9 @@ function SectionHeader({ title, subtitle }: { title: string; subtitle: string })
 function TradeSection({ title, rows }: { title: string; rows: PaperTrade[] }) {
   const empty = title.startsWith("Açık")
     ? "Henüz gerçek Radar paper işlemi yok. Uygun sinyaller oluştuğunda sanal işlemler burada izlenecek."
-    : "Henüz kapanmış gerçek Radar paper işlemi yok.";
+    : title.startsWith("Doğrulanamayan")
+      ? "Doğrulanamayan işlem yok."
+      : "Henüz kapanmış gerçek Radar paper işlemi yok.";
   return (
     <section className="panel">
       <h2>{title}</h2>
@@ -1667,7 +1674,7 @@ function TradeSection({ title, rows }: { title: string; rows: PaperTrade[] }) {
               <div className="trade-head">
                 <b>{t.symbol}</b>
                 <span className="tag neutral">
-                  {t.exit_time ? "Kapandı" : "Açık"}
+                  {t.status === "UNVERIFIABLE" ? "Doğrulanamıyor" : t.exit_time ? "Kapandı" : "Açık"}
                 </span>
               </div>
               <dl>
@@ -1694,7 +1701,12 @@ function TradeSection({ title, rows }: { title: string; rows: PaperTrade[] }) {
                   </>
                 )}
               </dl>
-              {!t.exit_time && (
+              {t.status === "UNVERIFIABLE" && (
+                <p>{t.exit_reason === "UNVERIFIABLE_INVALID_LEVELS"
+                  ? "Geçersiz giriş / hedef seviyeleri."
+                  : "Geçmiş fiyat verisi veya işlem kanıtı eksik."} Aktif portföyden ayrıldı; K/Z hesaplanmadı.</p>
+              )}
+              {!t.exit_time && t.status !== "UNVERIFIABLE" && (
                 <p>
                   Güncel araştırma fiyatı yoksa gerçekleşmemiş K/Z uydurulmaz.
                 </p>

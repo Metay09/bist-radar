@@ -17,7 +17,7 @@ from app.database.base import (
     SignalAuditRow,
 )
 from app.intraday.core import IntradaySnapshot
-from app.intraday.outcomes import HorizonOutcome, lifecycle
+from app.intraday.outcomes import HorizonOutcome, LabelStatus, lifecycle
 
 
 class IntradayRepository:
@@ -78,7 +78,11 @@ class IntradayRepository:
         return disposition
 
     def signals(
-        self, symbol: str | None = None, *, since: datetime | None = None
+        self,
+        symbol: str | None = None,
+        *,
+        since: datetime | None = None,
+        unfinished_only: bool = False,
     ) -> list[dict[str, object]]:
         with self.session_factory() as session:
             query = select(MlFeatureSnapshotRow)
@@ -86,6 +90,15 @@ class IntradayRepository:
                 query = query.where(MlFeatureSnapshotRow.symbol == symbol)
             if since is not None:
                 query = query.where(MlFeatureSnapshotRow.signal_time >= since)
+            if unfinished_only:
+                terminal_audit = select(SignalAuditRow.signal_id).where(
+                    SignalAuditRow.audit_version == 2,
+                    SignalAuditRow.terminal_at.is_not(None),
+                )
+                query = query.where(
+                    (MlFeatureSnapshotRow.lifecycle != "FULLY_LABELED")
+                    | MlFeatureSnapshotRow.signal_id.not_in(terminal_audit)
+                )
             rows = session.scalars(query.order_by(MlFeatureSnapshotRow.signal_time.desc()))
             return [dict(row.features) | {"lifecycle": row.lifecycle} for row in rows]
 
@@ -100,8 +113,16 @@ class IntradayRepository:
                     select(MlOutcomeRow).where(MlOutcomeRow.signal_id == signal_id)
                 )
             }
+            effective = dict(outcomes)
             for horizon, item in outcomes.items():
                 row = existing.get(horizon)
+                if (
+                    row is not None
+                    and row.status == "LABEL_AVAILABLE"
+                    and item.status.value == "LABEL_PENDING"
+                ):
+                    effective[horizon] = HorizonOutcome(horizon, LabelStatus.LABEL_AVAILABLE)
+                    continue
                 payload = jsonable(asdict(item))
                 if row is None:
                     session.add(
@@ -114,7 +135,7 @@ class IntradayRepository:
                     )
                 elif row.status != item.status.value or row.outcome != payload:
                     row.status, row.outcome = item.status.value, payload
-            signal.lifecycle = lifecycle(outcomes)
+            signal.lifecycle = lifecycle(effective)
 
     def save_audit(self, signal_id: str, audit: Mapping[str, object], now: datetime) -> None:
         with self.session_factory.begin() as session:

@@ -359,7 +359,12 @@ def performance_summary() -> dict[str, object]:
     return {
         "paper_only": True,
         "trade_count": len(trades),
-        "open_positions": sum(trade.exit_time is None for trade in trades),
+        "open_positions": sum(
+            trade.exit_time is None and trade.active_symbol is not None for trade in trades
+        ),
+        "unverifiable_trades": sum(
+            trade.exit_time is None and trade.active_symbol is None for trade in trades
+        ),
         "closed_trades": sum(trade.exit_time is not None for trade in trades),
         "realized_pnl": float(realized),
         "unrealized_pnl": None,

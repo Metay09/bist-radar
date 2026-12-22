@@ -179,11 +179,23 @@ class RadarPaperBridge:
                         PaperTradeRow.portfolio_id == "paper-default",
                         PaperTradeRow.strategy_id == "radar-intraday-v1",
                         PaperTradeRow.exit_time.is_(None),
+                        PaperTradeRow.active_symbol.is_not(None),
                     )
                 ).all()
-            if not bars or not isinstance(plan, dict):
+            if not bars:
+                if now - eligible_after > timedelta(hours=2):
+                    self._reject(event.execution_id, None, "ENTRY_WINDOW_EXPIRED")
+                    no_fill += 1
                 continue
             bar = bars[0]
+            if _utc(bar.timestamp) - eligible_after > timedelta(hours=2):
+                self._reject(event.execution_id, None, "ENTRY_WINDOW_EXPIRED")
+                no_fill += 1
+                continue
+            if not isinstance(plan, dict):
+                self._reject(event.execution_id, bar.timestamp, "INVALID_IMMUTABLE_PLAN")
+                no_fill += 1
+                continue
             targets = plan.get("targets", [])
             if not isinstance(targets, list) or len(targets) < 2:
                 self._reject(event.execution_id, bar.timestamp, "INVALID_IMMUTABLE_PLAN")
@@ -262,6 +274,7 @@ class RadarPaperBridge:
                         PaperTradeRow.portfolio_id == "paper-default",
                         PaperTradeRow.strategy_id == "radar-intraday-v1",
                         PaperTradeRow.exit_time.is_(None),
+                        PaperTradeRow.active_symbol.is_not(None),
                     )
                 )
             )
@@ -272,6 +285,7 @@ class RadarPaperBridge:
                     .where(
                         PaperTradeRow.trade_id == trade_id,
                         PaperTradeRow.exit_time.is_(None),
+                        PaperTradeRow.active_symbol.is_not(None),
                     )
                     .with_for_update()
                 )
@@ -279,6 +293,8 @@ class RadarPaperBridge:
                     continue
                 # Do not invent a valid plan for a legacy trade with invalid levels.
                 if not row.stop_price < row.entry_price < row.target_1 < row.target_2:
+                    row.active_symbol = None
+                    row.exit_reason = "UNVERIFIABLE_INVALID_LEVELS"
                     log.warning("paper_exit_invalid_legacy_levels trade_id=%s", trade_id)
                     continue
                 trade = self._domain_open(row)
@@ -312,6 +328,13 @@ class RadarPaperBridge:
                         log.warning(
                             "paper_exit_missing_history trade_id=%s expected=%s", trade_id, expected
                         )
+                        # The provider's intraday history window cannot repair this old gap.
+                        # Archive without inventing an exit, price or realized P/L.
+                        if now - expected > timedelta(
+                            days=self.settings.research_15m_lookback_days
+                        ):
+                            row.active_symbol = None
+                            row.exit_reason = "UNVERIFIABLE_HISTORY_GAP"
                         break
                     self.execution.evaluate_exit(
                         trade,
@@ -342,6 +365,13 @@ class RadarPaperBridge:
                         break
                     expected = following
                 bars.close()
+                if (
+                    row.active_symbol
+                    and row.exit_time is None
+                    and (now - expected > timedelta(days=self.settings.research_15m_lookback_days))
+                ):
+                    row.active_symbol = None
+                    row.exit_reason = "UNVERIFIABLE_HISTORY_GAP"
 
     @staticmethod
     def _domain_open(row: PaperTradeRow) -> ExecutedTrade:
@@ -368,7 +398,7 @@ class RadarPaperBridge:
     def _reject(
         self,
         execution_id: str,
-        bar: datetime,
+        bar: datetime | None,
         reason: str,
         provenance: dict[str, object] | None = None,
     ) -> None:
@@ -378,7 +408,7 @@ class RadarPaperBridge:
                 .where(PaperExecutionEventRow.execution_id == execution_id)
                 .with_for_update()
             )
-            if row is not None:
+            if row is not None and row.status == "PENDING_NEXT_BAR":
                 row.eligible_bar = bar
                 row.status = "NO_FILL"
                 row.provenance = (

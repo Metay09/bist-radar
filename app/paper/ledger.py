@@ -24,6 +24,7 @@ class PaperTrade:
     fees: Decimal = Decimal("0")
     slippage: Decimal = Decimal("0")
     net_return: Decimal = Decimal("0")
+    status: str = "OPEN"
 
 
 class PaperLedger:
@@ -90,7 +91,7 @@ class PaperLedger:
     def close_trade(
         self, trade: PaperTrade, when: datetime, price: Decimal, reason: str
     ) -> PaperTrade:
-        if trade.exit_time:
+        if trade.exit_time or trade.status == "UNVERIFIABLE":
             raise ValueError("trade already closed")
         entry_time = trade.entry_time
         if entry_time.tzinfo is None:
@@ -106,6 +107,7 @@ class PaperLedger:
             round_to_tick(raw_adjusted, TickDirection.FLOOR) if raw_adjusted > 0 else Decimal("0")
         )
         trade.exit_time, trade.exit_price, trade.exit_reason = when, adjusted, reason
+        trade.status = "CLOSED"
         trade.gross_return = (adjusted - trade.entry_price) * trade.position_size
         trade.fees = (
             (trade.entry_price + adjusted)

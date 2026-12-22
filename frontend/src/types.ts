@@ -146,5 +146,6 @@ export type PaperTrade = {
   exit_time?: string | null;
   exit_price?: number | null;
   exit_reason?: string | null;
+  status?: "OPEN" | "CLOSED" | "UNVERIFIABLE";
   net_return: number;
 };

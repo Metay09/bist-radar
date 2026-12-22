@@ -92,6 +92,7 @@ def test_dashboard_aggregates_real_persisted_data(monkeypatch) -> None:  # type:
             PaperTradeRow(
                 trade_id="t1",
                 symbol="ASELS",
+                active_symbol="ASELS",
                 signal_time=stamp,
                 entry_time=stamp,
                 entry_price=Decimal("100"),

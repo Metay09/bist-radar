@@ -396,7 +396,16 @@ def research_status() -> dict[str, object]:
 def research_evidence() -> dict[str, object]:
     snapshot = research_repository.latest_report("evidence_status")
     if snapshot is not None:
-        return snapshot
+        generated = snapshot.get("generated_at")
+        stamp = datetime.fromisoformat(generated) if isinstance(generated, str) else None
+        if stamp is not None and stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=UTC)
+        stale = (
+            stamp is None
+            or (datetime.now(UTC) - stamp).total_seconds()
+            > settings.research_health_stale_hours * 3600
+        )
+        return snapshot | {"snapshot_status": "STALE" if stale else "CURRENT"}
     if settings.data_environment != "fixture":
         raise HTTPException(503, "Evidence snapshot not yet available")
     return evidence_repository.evidence_status()
