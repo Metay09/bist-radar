@@ -1,5 +1,5 @@
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from typing import Any
@@ -16,6 +16,7 @@ from app.database.base import (
     PaperTradeRow,
     SessionLocal,
 )
+from app.market.calendar import bist_calendar
 from app.paper.execution import ExecutionConfig, PaperExecutionEngine
 from app.risk.trade_plan_view import TRADE_PLAN_POLICY_VERSION
 
@@ -77,7 +78,10 @@ class RadarPaperBridge:
         if self.settings.trading_mode != "paper" or self.settings.live_trading:
             raise RuntimeError("PAPER_BRIDGE_REQUIRES_PAPER_ONLY_MODE")
         current = now or datetime.now(UTC)
+        self._close_open_positions(current)
         executed, no_fill = self._execute_pending(current)
+        if executed:
+            self._close_open_positions(current)
         registered = ineligible = 0
         candidates = report.get("candidates", [])
         for raw in candidates if isinstance(candidates, list) else []:
@@ -152,8 +156,9 @@ class RadarPaperBridge:
                     .where(
                         MarketBarRow.symbol == event.symbol,
                         MarketBarRow.timeframe == "15m",
+                        MarketBarRow.provider_id == "yfinance-research",
                         MarketBarRow.timestamp > eligible_after,
-                        MarketBarRow.timestamp <= now,
+                        MarketBarRow.timestamp <= now - timedelta(minutes=15),
                     )
                     .order_by(MarketBarRow.timestamp)
                     .limit(2)
@@ -163,6 +168,7 @@ class RadarPaperBridge:
                     .where(
                         MarketBarRow.symbol == event.symbol,
                         MarketBarRow.timeframe == "15m",
+                        MarketBarRow.provider_id == "yfinance-research",
                         MarketBarRow.timestamp <= signal_time,
                     )
                     .order_by(MarketBarRow.timestamp.desc())
@@ -229,6 +235,115 @@ class RadarPaperBridge:
         return executed, no_fill
 
     @staticmethod
+    def _next_expected_bar(stamp: datetime) -> datetime | None:
+        """Only advance across known sessions; missing bars are not trade evidence."""
+        calendar = bist_calendar()
+        session = calendar.session(stamp)
+        step = timedelta(minutes=15)
+        if not session.verified or session.closes_at is None:
+            return None
+        candidate = _utc(stamp) + step
+        if candidate + step <= _utc(session.closes_at):
+            return candidate
+        for offset in range(1, 11):
+            following = calendar.session(session.day + timedelta(days=offset))
+            if not following.verified:
+                return None
+            if following.opens_at is not None:
+                return _utc(following.opens_at)
+        return None
+
+    def _close_open_positions(self, now: datetime) -> None:
+        """Replay actual completed bars from the entry, conservatively stop at any gap."""
+        with self.session_factory() as session:
+            ids = list(
+                session.scalars(
+                    select(PaperTradeRow.trade_id).where(
+                        PaperTradeRow.portfolio_id == "paper-default",
+                        PaperTradeRow.strategy_id == "radar-intraday-v1",
+                        PaperTradeRow.exit_time.is_(None),
+                    )
+                )
+            )
+        for trade_id in ids:
+            with self.session_factory.begin() as session:
+                row = session.scalar(
+                    select(PaperTradeRow)
+                    .where(
+                        PaperTradeRow.trade_id == trade_id,
+                        PaperTradeRow.exit_time.is_(None),
+                    )
+                    .with_for_update()
+                )
+                if row is None:
+                    continue
+                # Do not invent a valid plan for a legacy trade with invalid levels.
+                if not row.stop_price < row.entry_price < row.target_1 < row.target_2:
+                    log.warning("paper_exit_invalid_legacy_levels trade_id=%s", trade_id)
+                    continue
+                trade = self._domain_open(row)
+                expected = _utc(row.entry_time)
+                prior = session.scalar(
+                    select(MarketBarRow.close)
+                    .where(
+                        MarketBarRow.symbol == row.symbol,
+                        MarketBarRow.provider_id == "yfinance-research",
+                        MarketBarRow.timeframe == "15m",
+                        MarketBarRow.timestamp < row.entry_time,
+                    )
+                    .order_by(MarketBarRow.timestamp.desc())
+                    .limit(1)
+                )
+                bars = session.scalars(
+                    select(MarketBarRow)
+                    .where(
+                        MarketBarRow.symbol == row.symbol,
+                        MarketBarRow.provider_id == "yfinance-research",
+                        MarketBarRow.timeframe == "15m",
+                        MarketBarRow.timestamp >= row.entry_time,
+                        MarketBarRow.timestamp <= now - timedelta(minutes=15),
+                    )
+                    .order_by(MarketBarRow.timestamp)
+                    .execution_options(yield_per=250)
+                )
+                for bar in bars:
+                    stamp = _utc(bar.timestamp)
+                    if stamp != expected:
+                        log.warning(
+                            "paper_exit_missing_history trade_id=%s expected=%s", trade_id, expected
+                        )
+                        break
+                    self.execution.evaluate_exit(
+                        trade,
+                        stamp,
+                        Decimal(str(bar.open)),
+                        Decimal(str(bar.high)),
+                        Decimal(str(bar.low)),
+                        Decimal("0"),
+                        volume=Decimal(str(bar.volume)),
+                        previous_close=Decimal(str(prior)) if prior is not None else None,
+                        close=Decimal(str(bar.close)),
+                    )
+                    if trade.exit_time is not None:
+                        row.active_symbol = None
+                        row.exit_time, row.exit_price, row.exit_reason = (
+                            trade.exit_time,
+                            trade.exit_price,
+                            trade.exit_reason,
+                        )
+                        row.gross_return = trade.gross_pnl
+                        row.fees = trade.commission
+                        row.slippage = trade.slippage
+                        row.net_return = trade.net_pnl
+                        break
+                    prior = bar.close
+                    following = self._next_expected_bar(stamp)
+                    if following is None:
+                        break
+                    expected = following
+                bars.close()
+
+    @staticmethod
     def _domain_open(row: PaperTradeRow) -> ExecutedTrade:
         return ExecutedTrade(
             "persisted",
@@ -247,6 +362,7 @@ class RadarPaperBridge:
             Decimal("0"),
             "NEXT_BAR_OPEN",
             initial_risk=row.position_size * (row.entry_price - row.stop_price),
+            slippage=row.slippage,
         )
 
     def _reject(

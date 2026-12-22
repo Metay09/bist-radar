@@ -12,6 +12,7 @@ from app.intraday.ingestion import IntradayDataUpdater
 from app.intraday.service import safe_intraday_cycle
 from app.notifications.alerts import AlertCandidate, AlertDispatcher, TelegramClient
 from app.operations.jobs import job_lock, mark_job
+from app.research.daily_scan import DailyResearchUpdater
 from app.universe.service import KapMarketUniverseSource, UniverseRepository
 
 
@@ -86,6 +87,17 @@ def run() -> None:
                         "universe_refresh_failed error=%s; retaining prior snapshot",
                         type(universe_exc).__name__,
                     )
+            try:
+                daily = DailyResearchUpdater()
+                if daily.due(now):
+                    with job_lock("daily_research_scan") as acquired:
+                        if acquired:
+                            daily_report, stamp = daily.run(now)
+                            mark_job("daily_research_scan", True, daily_report, stamp)
+            except Exception as daily_exc:
+                mark_job("daily_research_scan", False, {"reason": type(daily_exc).__name__})
+                log.warning("daily_research_scan_failed error=%s", type(daily_exc).__name__)
+            now = datetime.now(UTC)
             local = now.astimezone(ZoneInfo("Europe/Istanbul"))
             minutes = 15 - (local.minute % 15)
             next_scan = now + timedelta(minutes=minutes, seconds=30 - local.second)

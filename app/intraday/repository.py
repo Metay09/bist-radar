@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -77,12 +77,16 @@ class IntradayRepository:
                 return "REJECTED_DUPLICATE"
         return disposition
 
-    def signals(self, symbol: str | None = None) -> list[dict[str, object]]:
+    def signals(
+        self, symbol: str | None = None, *, since: datetime | None = None
+    ) -> list[dict[str, object]]:
         with self.session_factory() as session:
             query = select(MlFeatureSnapshotRow)
             if symbol:
                 query = query.where(MlFeatureSnapshotRow.symbol == symbol)
-            rows = session.scalars(query.order_by(MlFeatureSnapshotRow.signal_time.desc())).all()
+            if since is not None:
+                query = query.where(MlFeatureSnapshotRow.signal_time >= since)
+            rows = session.scalars(query.order_by(MlFeatureSnapshotRow.signal_time.desc()))
             return [dict(row.features) | {"lifecycle": row.lifecycle} for row in rows]
 
     def save_outcomes(self, signal_id: str, outcomes: dict[str, HorizonOutcome]) -> None:
@@ -150,15 +154,23 @@ class IntradayRepository:
                 setattr(row, field, audit[field])
             row.updated_at = now
 
-    def outcomes(self) -> list[dict[str, object]]:
+    def _outcome_rows(self, horizon: str | None = None) -> Iterator[dict[str, object]]:
+        # One streaming SQL join instead of one query per outcome row.
         with self.session_factory() as session:
-            rows = session.scalars(select(MlOutcomeRow).order_by(MlOutcomeRow.id)).all()
-            output = []
-            for row in rows:
-                signal = session.get(MlFeatureSnapshotRow, row.signal_id)
-                features = {} if signal is None else dict(signal.features)
-                output.append(features | dict(row.outcome) | {"signal_id": row.signal_id})
-            return output
+            query = select(
+                MlOutcomeRow.signal_id, MlOutcomeRow.outcome, MlFeatureSnapshotRow.features
+            ).outerjoin(
+                MlFeatureSnapshotRow, MlFeatureSnapshotRow.signal_id == MlOutcomeRow.signal_id
+            )
+            if horizon is not None:
+                query = query.where(MlOutcomeRow.horizon == horizon)
+            for signal_id, outcome, features in session.execute(
+                query.order_by(MlOutcomeRow.id).execution_options(yield_per=1000)
+            ):
+                yield dict(features or {}) | dict(outcome) | {"signal_id": signal_id}
+
+    def outcomes(self, horizon: str | None = None) -> list[dict[str, object]]:
+        return list(self._outcome_rows(horizon))
 
     def outcome_summaries(self) -> list[dict[str, object]]:
         """Return one user-facing record per signal without collapsing pending horizons."""
@@ -175,7 +187,7 @@ class IntradayRepository:
             "hit_plus_5_percent",
             "hit_stop_first",
         }
-        for row in self.outcomes():
+        for row in self._outcome_rows():
             signal_id = str(row["signal_id"])
             summary = summaries.setdefault(
                 signal_id, {key: value for key, value in row.items() if key not in excluded}

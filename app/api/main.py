@@ -3,7 +3,7 @@ from collections import defaultdict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from time import perf_counter
 from typing import Any
@@ -52,6 +52,7 @@ from app.operations.health import health_snapshot
 from app.operations.storage import storage_projection
 from app.paper.ledger import PaperLedger
 from app.paper.repository import PaperTradeRepository
+from app.research.daily_scan import latest_closed_session
 from app.research.early_detection import EarlyDetectionService
 from app.research.governance import EvidenceRepository
 from app.universe.service import UniverseRepository
@@ -198,7 +199,7 @@ def research_early_detection() -> dict[str, object]:
 
 @app.get("/symbols")
 def symbols() -> list[str]:
-    return service.symbols
+    return service.symbols if settings.data_environment == "fixture" else universe()
 
 
 @app.get("/universe")
@@ -209,7 +210,7 @@ def universe() -> list[str]:
 @app.get("/universe/summary")
 def universe_summary() -> dict[str, object]:
     summary = universe_repository.summary(settings.intraday_stale_minutes)
-    report = research_repository.latest_report("intraday_scan", require_candidates=True) or {}
+    report = research_repository.latest_report("intraday_scan") or {}
     scanned = report.get("stage_b_symbols")
     actually_scanned = scanned if isinstance(scanned, int) else None
     active = summary.get("total_active_equities")
@@ -253,20 +254,25 @@ def universe_failures() -> list[dict[str, object]]:
 
 @app.get("/radar")
 def radar() -> list[dict[str, object]]:
-    return [asdict(item) for item in service.scan()]
+    if settings.data_environment == "fixture":
+        return [asdict(item) for item in service.scan()]
+    return [
+        row | {"score": row.get("radar_score"), "signal_class": row.get("classification")}
+        for row in dashboard_candidates()
+    ]
 
 
 @app.get("/radar/{symbol}")
 def radar_symbol(symbol: str) -> dict[str, object]:
-    result = next((x for x in service.scan() if x.symbol == symbol.upper()), None)
+    result = next((x for x in radar() if x.get("symbol") == symbol.upper()), None)
     if not result:
         raise HTTPException(404, "symbol not found")
-    return asdict(result)
+    return result
 
 
 @app.get("/signals")
 def signals() -> list[dict[str, object]]:
-    return [asdict(x) for x in service.scan() if x.signal_class != SignalClass.NO_SIGNAL]
+    return [x for x in radar() if x.get("signal_class") != SignalClass.NO_SIGNAL]
 
 
 @app.get("/paper/trades")
@@ -291,7 +297,7 @@ def system_status() -> dict[str, object]:
         "last_successful_scan": service.last_successful_scan,
         "last_error": service.last_error,
         "worker_last_scan": last_worker_scan(),
-        "provider": "fixture",
+        "provider": "fixture" if settings.data_environment == "fixture" else "yfinance-research",
         "takas": "TAKAS_DATA_UNAVAILABLE",
         "trading_mode": "paper",
     }
@@ -388,6 +394,11 @@ def research_status() -> dict[str, object]:
 
 @app.get("/research/evidence")
 def research_evidence() -> dict[str, object]:
+    snapshot = research_repository.latest_report("evidence_status")
+    if snapshot is not None:
+        return snapshot
+    if settings.data_environment != "fixture":
+        raise HTTPException(503, "Evidence snapshot not yet available")
     return evidence_repository.evidence_status()
 
 
@@ -425,7 +436,13 @@ def latest_research_scan() -> dict[str, object]:
     report = research_repository.latest_report("scan")
     if report is None:
         raise HTTPException(404, "research scan not available")
-    return report
+    target = latest_closed_session(datetime.now(UTC))
+    session_date = report.get("session_date")
+    if not isinstance(session_date, str):
+        # Older manually-created reports have no verified session provenance.
+        return report | {"stale": True, "freshness_status": "LEGACY_UNVERIFIED"}
+    stale = target is None or session_date != target.day.isoformat()
+    return report | {"stale": stale, "freshness_status": "STALE" if stale else "CURRENT"}
 
 
 @app.get("/research/scan/{symbol}")
@@ -457,7 +474,7 @@ def latest_research_replay() -> dict[str, object]:
 
 @app.get("/intraday/status")
 def intraday_status() -> dict[str, object]:
-    latest = research_repository.latest_report("intraday_scan", require_candidates=True)
+    latest = research_repository.latest_report("intraday_scan")
     return {
         "strategy_id": "radar-intraday-v1",
         "provider": "yfinance-research",
@@ -470,7 +487,7 @@ def intraday_status() -> dict[str, object]:
 
 @app.get("/intraday/scan")
 def intraday_scan() -> dict[str, object]:
-    report = research_repository.latest_report("intraday_scan", require_candidates=True)
+    report = research_repository.latest_report("intraday_scan")
     if report is None:
         return {"strategy_id": "radar-intraday-v1", "candidates": [], "status": "NO_SCAN"}
     return report
@@ -504,7 +521,7 @@ def signal_accuracy(group: str = "score", horizon: str = "120m") -> list[dict[st
     allowed = {"15m", "30m", "60m", "120m", "EOD", "NEXT_DAY"}
     if horizon not in allowed:
         raise HTTPException(422, "invalid outcome horizon")
-    rows = [row for row in intraday_repository.outcomes() if row.get("horizon") == horizon]
+    rows = intraday_repository.outcomes(horizon)
     return accuracy_buckets(rows, group)
 
 

@@ -51,6 +51,7 @@ class IntradayDataUpdater:
         self.provider = provider or YFinanceResearchProvider(
             price_mode=settings.research_price_mode,
             attempts=settings.intraday_provider_retry_limit,
+            max_concurrency=settings.intraday_provider_max_concurrency,
         )
         self.repository = repository or ResearchRepository(session_factory)
         self.session_factory = session_factory
@@ -76,41 +77,56 @@ class IntradayDataUpdater:
         # revision overlap without redownloading the former seven-day operational window.
         start: date = local_day - timedelta(days=2)
         end: date = local_day + timedelta(days=1)
-        provider_started = monotonic()
-        results, failures = self.provider.download_many_intraday(
-            symbols,
-            start,
-            end,
-            Timeframe.M15,
-            settings.intraday_provider_batch_size,
-        )
-        provider_seconds = monotonic() - provider_started
-        self.universe_repository.record_provider_results(results, failures, current)
-        downloaded = [bar for result in results.values() for bar in result.bars]
-        completed = [
-            bar
-            for bar in downloaded
-            if completed_intraday_bar(bar.timestamp, settings.intraday_scan_minutes, current)
-        ]
-        latest_provider = max((bar.timestamp for bar in downloaded), default=None)
-        latest_completed = max((bar.timestamp for bar in completed), default=None)
-        inserted = duplicates = 0
-        persistence_started = monotonic()
-        if completed:
-            report: dict[str, object] = {
-                "provider": self.provider.metadata.provider_id,
-                "flags": ["RESEARCH_ONLY", "UNVERIFIED_SOURCE", "INTRADAY_RANGE_LIMITED"],
-                "timeframe": "15m",
-                "requested_symbols": len(symbols),
-                "found_symbols": len(results),
-                "failures": failures,
-                "bars": len(completed),
-                "actual_start": min(bar.timestamp for bar in completed),
-                "actual_end": latest_completed,
-                "universe_hash": universe_hash,
-            }
-            _, inserted, duplicates = self.repository.import_dataset(completed, report, report)
-        persistence_seconds = monotonic() - persistence_started
+        provider_seconds = persistence_seconds = 0.0
+        found = failed = downloaded_count = completed_count = inserted = duplicates = 0
+        latest_provider = latest_completed = None
+        batch_size = max(1, settings.intraday_provider_batch_size)
+        for offset in range(0, len(symbols), batch_size):
+            batch = symbols[offset : offset + batch_size]
+            provider_started = monotonic()
+            results, failures = self.provider.download_many_intraday(
+                batch, start, end, Timeframe.M15, batch_size
+            )
+            provider_seconds += monotonic() - provider_started
+            self.universe_repository.record_provider_results(results, failures, current)
+            found += len(results)
+            failed += len(failures)
+            downloaded = [bar for result in results.values() for bar in result.bars]
+            completed = [
+                bar
+                for bar in downloaded
+                if completed_intraday_bar(bar.timestamp, settings.intraday_scan_minutes, current)
+            ]
+            downloaded_count += len(downloaded)
+            completed_count += len(completed)
+            batch_latest = max((bar.timestamp for bar in downloaded), default=None)
+            if batch_latest is not None and (
+                latest_provider is None or batch_latest > latest_provider
+            ):
+                latest_provider = batch_latest
+            batch_completed = max((bar.timestamp for bar in completed), default=None)
+            if batch_completed is not None and (
+                latest_completed is None or batch_completed > latest_completed
+            ):
+                latest_completed = batch_completed
+            persistence_started = monotonic()
+            if completed:
+                report: dict[str, object] = {
+                    "provider": self.provider.metadata.provider_id,
+                    "flags": ["RESEARCH_ONLY", "UNVERIFIED_SOURCE", "INTRADAY_RANGE_LIMITED"],
+                    "timeframe": "15m",
+                    "requested_symbols": len(batch),
+                    "found_symbols": len(results),
+                    "failures": failures,
+                    "bars": len(completed),
+                    "actual_start": min(bar.timestamp for bar in completed),
+                    "actual_end": batch_completed,
+                    "universe_hash": universe_hash,
+                }
+                _, added, duplicate = self.repository.import_dataset(completed, report, report)
+                inserted += added
+                duplicates += duplicate
+            persistence_seconds += monotonic() - persistence_started
         with self.session_factory() as session:
             latest_persisted = session.scalar(
                 select(MarketBarRow.timestamp)
@@ -126,28 +142,28 @@ class IntradayDataUpdater:
             if latest_persisted is not None and latest_persisted.tzinfo is None
             else latest_persisted
         )
-        fresh = persisted_utc is not None and (
-            current.astimezone(UTC) - persisted_utc.astimezone(UTC)
+        fresh = latest_completed is not None and (
+            current.astimezone(UTC) - latest_completed.astimezone(UTC)
         ) <= timedelta(minutes=settings.intraday_stale_minutes)
         reason = None
-        if not results:
+        if not found:
             reason = "PROVIDER_EMPTY"
-        elif not completed:
+        elif not completed_count:
             reason = "NO_COMPLETED_BARS"
         elif not fresh:
             reason = "PROVIDER_OLD_BARS_ONLY"
         return IntradayUpdateResult(
-            fresh,
+            fresh and found > 0 and completed_count > 0,
             len(symbols),
-            len(results),
-            len(downloaded),
-            len(completed),
+            found,
+            downloaded_count,
+            completed_count,
             inserted,
             duplicates,
             latest_provider,
             latest_completed,
             persisted_utc,
-            len(failures),
+            failed,
             reason,
             round(provider_seconds, 3),
             round(persistence_seconds, 3),

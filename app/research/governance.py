@@ -5,12 +5,14 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from statistics import median
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import numpy as np
 from sqlalchemy import func, select
 
 from app.adaptive.engine import POLICY_VERSION
+from app.backtest.repository import jsonable
 from app.core.config import get_settings
 from app.database.base import (
     AdaptiveSetupRow,
@@ -25,6 +27,7 @@ from app.database.base import (
     MlPredictionRow,
     ResearchDatasetVersionRow,
     ResearchLabelRow,
+    ResearchReportRow,
     SessionLocal,
     SignalAuditRow,
     WeeklyResearchReportRow,
@@ -105,18 +108,29 @@ class EvidenceRepository:
                             },
                         )
                     )
-            signals = session.scalars(select(MlFeatureSnapshotRow)).all()
-            existing = {
-                (signal_id, name)
-                for signal_id, name in session.execute(
-                    select(FeatureObservationRow.signal_id, FeatureObservationRow.feature_name)
-                ).all()
-            }
+            names = [spec.name for spec in FEATURE_MANIFEST]
+            complete = (
+                select(FeatureObservationRow.signal_id)
+                .where(FeatureObservationRow.feature_name.in_(names))
+                .group_by(FeatureObservationRow.signal_id)
+                .having(func.count() == len(names))
+            )
+            signals = session.scalars(
+                select(MlFeatureSnapshotRow)
+                .where(MlFeatureSnapshotRow.signal_id.not_in(complete))
+                .execution_options(yield_per=200)
+            )
             inserted = 0
             for signal in signals:
+                existing = set(
+                    session.scalars(
+                        select(FeatureObservationRow.feature_name).where(
+                            FeatureObservationRow.signal_id == signal.signal_id
+                        )
+                    )
+                )
                 for spec in FEATURE_MANIFEST:
-                    key = (signal.signal_id, spec.name)
-                    if key in existing:
+                    if spec.name in existing:
                         continue
                     value = signal.features.get(spec.name)
                     if value is None and spec.name == "radar_score_15m":
@@ -131,6 +145,8 @@ class EvidenceRepository:
                         )
                     )
                     inserted += 1
+                # Bound SQLAlchemy pending ORM objects during a first historical import.
+                session.flush()
         return inserted
 
     def mature_labels(self, now: datetime) -> int:
@@ -144,15 +160,20 @@ class EvidenceRepository:
                 .where(
                     SignalAuditRow.result_classification.in_(TERMINAL_RESULTS),
                     SignalAuditRow.terminal_at.is_not(None),
+                    SignalAuditRow.signal_id.not_in(select(ResearchLabelRow.signal_id)),
                 )
-            ).all()
-            existing = set(session.scalars(select(ResearchLabelRow.signal_id)).all())
-            setups = {row.signal_id: row for row in session.scalars(select(AdaptiveSetupRow)).all()}
+                .execution_options(yield_per=200)
+            )
             inserted = 0
             for audit, signal in rows:
-                if signal.signal_id in existing or audit.terminal_at is None:
+                if audit.terminal_at is None:
                     continue
-                setup = setups.get(signal.signal_id)
+                setup = session.scalar(
+                    select(AdaptiveSetupRow)
+                    .where(AdaptiveSetupRow.signal_id == signal.signal_id)
+                    .order_by(AdaptiveSetupRow.updated_at.desc())
+                    .limit(1)
+                )
                 realized = None
                 if setup is not None and isinstance(
                     setup.metrics.get("realized_r_after_cost"), (int, float)
@@ -188,6 +209,8 @@ class EvidenceRepository:
                     )
                 )
                 inserted += 1
+                if inserted % 200 == 0:
+                    session.flush()
         return inserted
 
     def version_dataset(self, now: datetime) -> str | None:
@@ -662,6 +685,15 @@ class EvidenceRepository:
         week_start = session_day - timedelta(days=session_day.weekday())
         status = self.evidence_status(now)
         with self.session_factory.begin() as session:
+            session.add(
+                ResearchReportRow(
+                    report_id=str(uuid4()),
+                    report_type="evidence_status",
+                    dataset_id="evidence-live",
+                    created_at=now,
+                    payload=jsonable(status | {"generated_at": now}),
+                )
+            )
             labels = session.scalars(
                 select(ResearchLabelRow).where(
                     ResearchLabelRow.terminal_at

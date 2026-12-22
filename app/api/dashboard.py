@@ -66,7 +66,7 @@ def freshness(timestamp: datetime | None, stale_minutes: int = 45) -> dict[str, 
 
 
 def dashboard_summary() -> dict[str, object]:
-    report = ResearchRepository().latest_report("intraday_scan", require_candidates=True) or {}
+    report = ResearchRepository().latest_report("intraday_scan") or {}
     report_candidates = report.get("candidates", [])
     candidates = _unique_candidates(
         report_candidates if isinstance(report_candidates, list) else []
@@ -109,7 +109,7 @@ def dashboard_summary() -> dict[str, object]:
 
 
 def candidates() -> list[dict[str, object]]:
-    report = ResearchRepository().latest_report("intraday_scan", require_candidates=True) or {}
+    report = ResearchRepository().latest_report("intraday_scan") or {}
     return _candidates_from_report(report)
 
 
@@ -246,7 +246,7 @@ def _persisted_plans(candidate_rows: list[dict[str, object]]) -> dict[str, dict[
 
 def dashboard_opportunities() -> dict[str, object]:
     """Coherent candidate + backend-owned plan view from a single completed scan."""
-    report = ResearchRepository().latest_report("intraday_scan", require_candidates=True) or {}
+    report = ResearchRepository().latest_report("intraday_scan") or {}
     candidate_rows = _candidates_from_report(report)
     plans = _persisted_plans(candidate_rows)
     data_timestamp = report.get("data_timestamp")

@@ -128,3 +128,59 @@ def test_bridge_never_backfills_a_bar_from_before_order_request_time() -> None:
     with sessions() as session:
         event = session.scalar(select(PaperExecutionEventRow))
         assert event is not None and event.status == "PENDING_NEXT_BAR"
+
+
+def test_paper_exit_replays_completed_bar_without_inventing_missing_history() -> None:
+    from decimal import Decimal
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    entry = datetime(2026, 8, 24, 10, tzinfo=UTC)
+    with sessions.begin() as session:
+        for symbol in ("ASELS", "THYAO"):
+            session.add(
+                PaperTradeRow(
+                    trade_id=symbol,
+                    symbol=symbol,
+                    portfolio_id="paper-default",
+                    strategy_id="radar-intraday-v1",
+                    active_symbol=symbol,
+                    signal_time=entry - timedelta(minutes=15),
+                    entry_time=entry,
+                    entry_price=Decimal("100"),
+                    position_size=Decimal("10"),
+                    stop_price=Decimal("97"),
+                    target_1=Decimal("105"),
+                    target_2=Decimal("110"),
+                    slippage=Decimal("1"),
+                )
+            )
+        for symbol, stamp, low in (
+            ("ASELS", entry, 99),
+            ("ASELS", entry + timedelta(minutes=15), 96),
+            ("THYAO", entry + timedelta(minutes=15), 96),
+        ):
+            session.add(
+                MarketBarRow(
+                    symbol=symbol,
+                    timestamp=stamp,
+                    open=100,
+                    high=106 if low == 96 else 101,
+                    low=low,
+                    close=100,
+                    volume=10000,
+                    timeframe="15m",
+                    provider_id="yfinance-research",
+                )
+            )
+    bridge = RadarPaperBridge(sessions)
+    bridge.process({"candidates": []}, entry + timedelta(minutes=30))
+    bridge.process({"candidates": []}, entry + timedelta(minutes=45))
+    with sessions() as session:
+        closed = session.scalar(select(PaperTradeRow).where(PaperTradeRow.symbol == "ASELS"))
+        missing = session.scalar(select(PaperTradeRow).where(PaperTradeRow.symbol == "THYAO"))
+        assert closed is not None and closed.exit_reason == "STOP_FIRST_AMBIGUITY"
+        assert closed.active_symbol is None and closed.net_return < 0
+        assert closed.slippage >= Decimal("1")
+        assert missing is not None and missing.exit_time is None

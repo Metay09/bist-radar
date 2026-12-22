@@ -8,38 +8,63 @@ from sqlalchemy import text
 from app.database.base import EventRow, SessionLocal, WorkerStateRow
 
 
-@contextmanager
-def job_lock(job_name: str, session_factory: Any = SessionLocal) -> Iterator[bool]:
-    """PostgreSQL advisory lock; SQLite test fallback uses persistent RUNNING state."""
-    with session_factory() as session:
-        dialect = session.bind.dialect.name
-        if dialect == "postgresql":
-            acquired = bool(
-                session.scalar(
-                    text("SELECT pg_try_advisory_lock(hashtext(:name))"), {"name": job_name}
-                )
-            )
-        else:
-            state = session.get(WorkerStateRow, job_name)
-            acquired = state is None or state.status != "RUNNING"
-        if not acquired:
-            yield False
-            return
+def _start_job(job_name: str, session_factory: Any) -> None:
+    with session_factory.begin() as session:
         state = session.get(WorkerStateRow, job_name)
         if state is None:
             state = WorkerStateRow(job_name=job_name, status="RUNNING", detail={})
             session.add(state)
         state.status, state.last_started_at = "RUNNING", datetime.now(UTC)
-        session.commit()
-        try:
-            yield True
-        finally:
+
+
+def _finish_running(job_name: str, session_factory: Any) -> None:
+    with session_factory.begin() as session:
+        state = session.get(WorkerStateRow, job_name)
+        if state is not None and state.status == "RUNNING":
             state.status = "IDLE"
-            session.commit()
-            if dialect == "postgresql":
-                session.execute(
-                    text("SELECT pg_advisory_unlock(hashtext(:name))"), {"name": job_name}
+
+
+@contextmanager
+def job_lock(job_name: str, session_factory: Any = SessionLocal) -> Iterator[bool]:
+    """Keep the PostgreSQL advisory lock on one dedicated connection."""
+    with session_factory() as session:
+        bind = session.bind
+        dialect = bind.dialect.name
+        if dialect != "postgresql":
+            state = session.get(WorkerStateRow, job_name)
+            acquired = state is None or state.status != "RUNNING"
+    if dialect == "postgresql":
+        # Committing an ORM Session may return its connection to the pool.
+        # Session-level advisory locks must instead stay on this same connection.
+        with bind.connect() as connection:
+            acquired = bool(
+                connection.scalar(
+                    text("SELECT pg_try_advisory_lock(hashtext(:name))"), {"name": job_name}
                 )
+            )
+            connection.commit()
+            try:
+                if acquired:
+                    _start_job(job_name, session_factory)
+                yield acquired
+            finally:
+                if acquired:
+                    try:
+                        _finish_running(job_name, session_factory)
+                    finally:
+                        connection.execute(
+                            text("SELECT pg_advisory_unlock(hashtext(:name))"), {"name": job_name}
+                        )
+                        connection.commit()
+        return
+    if not acquired:
+        yield False
+        return
+    _start_job(job_name, session_factory)
+    try:
+        yield True
+    finally:
+        _finish_running(job_name, session_factory)
 
 
 def mark_job(

@@ -99,6 +99,14 @@ class PaperExecutionEngine:
             order.transition(ExecutionState.REJECTED)
             order.rejection_reason = "REJECTED_ENTRY_GAP"
             return None
+        fill = round_to_tick(
+            open_price * (1 + self.config.slippage_bps / D("10000")), TickDirection.CEIL
+        )
+        if not order.stop < fill < order.target_1 < order.target_2:
+            order.transition(ExecutionState.REJECTED)
+            order.rejection_reason = "REJECTED_INVALID_FILL_LEVELS"
+            order.execution_provenance["no_fill_reason"] = order.rejection_reason
+            return None
         if len(open_trades) >= self.config.max_open_positions:
             order.transition(ExecutionState.REJECTED)
             order.rejection_reason = "REJECTED_PORTFOLIO_RISK"
@@ -122,9 +130,6 @@ class PaperExecutionEngine:
             order.transition(ExecutionState.REJECTED)
             order.rejection_reason = "REJECTED_PORTFOLIO_RISK"
             return None
-        fill = round_to_tick(
-            open_price * (1 + self.config.slippage_bps / D("10000")), TickDirection.CEIL
-        )
         order.transition(ExecutionState.OPEN)
         rejected_quantity = requested_quantity - quantity
         order.execution_provenance.update(

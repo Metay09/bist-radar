@@ -1,7 +1,7 @@
 import logging
-from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from itertools import groupby
 from time import perf_counter
 from typing import Any
 
@@ -35,40 +35,39 @@ class IntradayResearchService:
     def _frames(self, now: datetime | None = None) -> dict[str, pd.DataFrame]:
         settings = get_settings()
         cutoff = (now or datetime.now(UTC)) - timedelta(days=settings.intraday_frame_lookback_days)
-        with self.session_factory() as session:
-            rows = session.scalars(
-                select(MarketBarRow)
-                .where(
-                    MarketBarRow.provider_id == "yfinance-research",
-                    MarketBarRow.timeframe == "15m",
-                    MarketBarRow.timestamp >= cutoff,
-                )
-                .order_by(MarketBarRow.symbol, MarketBarRow.timestamp)
-            ).all()
-        grouped: dict[str, list[MarketBarRow]] = defaultdict(list)
         active = set(self.universe.active_symbols(available_only=True))
-        for row in rows:
-            if active and row.symbol not in active:
-                continue
-            grouped[row.symbol].append(row)
+        query = select(
+            MarketBarRow.symbol,
+            MarketBarRow.timestamp,
+            MarketBarRow.open,
+            MarketBarRow.high,
+            MarketBarRow.low,
+            MarketBarRow.close,
+            MarketBarRow.volume,
+        ).where(
+            MarketBarRow.provider_id == "yfinance-research",
+            MarketBarRow.timeframe == "15m",
+            MarketBarRow.timestamp >= cutoff,
+        )
+        if active:
+            query = query.where(MarketBarRow.symbol.in_(active))
+        query = query.order_by(MarketBarRow.symbol, MarketBarRow.timestamp)
+        # Keep only compact numeric frames, not the entire history as detached ORM
+        # objects with repeated JSON and identity-map state.
         frames: dict[str, pd.DataFrame] = {}
-        for symbol, items in grouped.items():
-            index = pd.DatetimeIndex([item.timestamp for item in items])
-            if index.tz is None:
-                index = index.tz_localize("UTC")
-            frames[symbol] = pd.DataFrame(
-                [
-                    {
-                        "open": row.open,
-                        "high": row.high,
-                        "low": row.low,
-                        "close": row.close,
-                        "volume": row.volume,
-                    }
-                    for row in items
-                ],
-                index=index,
-            )
+        with self.session_factory() as session:
+            rows = session.execute(query.execution_options(yield_per=2000))
+            for symbol, items in groupby(rows, key=lambda row: row.symbol):
+                frame = pd.DataFrame.from_records(
+                    [
+                        (row.timestamp, row.open, row.high, row.low, row.close, row.volume)
+                        for row in items
+                    ],
+                    columns=["timestamp", "open", "high", "low", "close", "volume"],
+                )
+                index = pd.DatetimeIndex(pd.to_datetime(frame.pop("timestamp"), utc=True))
+                frame.index = index
+                frames[symbol] = frame
         return frames
 
     def run(self, now: datetime | None = None) -> dict[str, object]:
@@ -83,6 +82,7 @@ class IntradayResearchService:
         fresh_symbols = 0
         scored_symbols = 0
         signals_created = 0
+        latest_observation: datetime | None = None
         for symbol, raw in frames.items():
             frame = completed_frame(raw, 15, current)
             if frame.empty:
@@ -91,6 +91,8 @@ class IntradayResearchService:
                 )
                 continue
             latest = pd.Timestamp(frame.index[-1]).to_pydatetime()
+            if latest_observation is None or latest > latest_observation:
+                latest_observation = latest
             if current.astimezone(UTC) - latest.astimezone(UTC) > timedelta(
                 minutes=settings.intraday_stale_minutes
             ):
@@ -158,10 +160,7 @@ class IntradayResearchService:
             "provider": "yfinance-research",
             "research_only": True,
             "generated_at": current,
-            "data_timestamp": max(
-                (row["timestamp"] for row in candidates),
-                default=None,  # type: ignore[type-var]
-            ),
+            "data_timestamp": latest_observation,
             "candidates": candidates,
             # Backward-compatible alias: evaluated now means actually scored.
             "evaluated_symbols": scored_symbols,
@@ -190,9 +189,13 @@ class IntradayResearchService:
         current = now or datetime.now(UTC)
         frames = self._frames(current)
         updated = 0
-        for signal in self.repository.signals():
+        cutoff = current - timedelta(days=get_settings().intraday_frame_lookback_days)
+        for signal in self.repository.signals(since=cutoff):
             symbol = str(signal["symbol"])
             if symbol not in frames:
+                continue
+            # Never label a historical signal using a truncated, unrelated later window.
+            if pd.Timestamp(signal["timestamp"]) not in frames[symbol].index:
                 continue
             price = signal["price"]
             if not isinstance(price, (int, float)):

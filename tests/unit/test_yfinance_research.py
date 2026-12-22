@@ -240,7 +240,8 @@ def test_vendor_boundary_misc_payload_failures(monkeypatch: pytest.MonkeyPatch) 
         provider._flatten([], "THYAO.IS")  # type: ignore[arg-type]
     single = vendor_frame()
     single.columns = pd.MultiIndex.from_product([single.columns, ["ONLY.IS"]])
-    assert not provider._flatten(single, "THYAO.IS").empty
+    with pytest.raises(ResearchProviderError, match="MultiIndex"):
+        provider._flatten(single, "THYAO.IS")
     aware = vendor_frame()
     aware.index = aware.index.tz_localize("UTC")
     assert (

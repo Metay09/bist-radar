@@ -13,7 +13,7 @@ from time import monotonic
 from typing import Any
 
 import numpy as np
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from app.backtest.replay_models import Timeframe
@@ -89,7 +89,12 @@ class IntradayResearchBackfill:
         )
 
     def run(
-        self, symbols: Sequence[str], timeframe: Timeframe, *, now: datetime | None = None
+        self,
+        symbols: Sequence[str],
+        timeframe: Timeframe,
+        *,
+        now: datetime | None = None,
+        incremental: bool = False,
     ) -> BackfillResult:
         if timeframe not in {Timeframe.M5, Timeframe.M15}:
             raise ValueError("research backfill supports 5m and 15m only")
@@ -105,9 +110,43 @@ class IntradayResearchBackfill:
         end: date = current.date() + timedelta(days=1)
         start: date = end - timedelta(days=lookback)
         provider_start = monotonic()
-        results, failures = self.provider.download_many_intraday(
-            list(symbols), start, end, timeframe, settings.research_batch_size
-        )
+        if incremental:
+            with self.session_factory() as session:
+                latest = dict(
+                    session.execute(
+                        select(MarketBarRow.symbol, func.max(MarketBarRow.timestamp))
+                        .where(
+                            MarketBarRow.provider_id == self.provider.metadata.provider_id,
+                            MarketBarRow.timeframe == timeframe.value,
+                            MarketBarRow.symbol.in_(symbols),
+                        )
+                        .group_by(MarketBarRow.symbol)
+                    ).all()
+                )
+            known = [symbol for symbol in symbols if symbol in latest]
+            missing = [symbol for symbol in symbols if symbol not in latest]
+            results, failures = {}, {}
+            for group, group_start in (
+                (missing, start),
+                (
+                    known,
+                    max(
+                        start,
+                        min((latest[symbol].date() for symbol in known), default=end)
+                        - timedelta(days=2),
+                    ),
+                ),
+            ):
+                if group:
+                    downloaded, errors = self.provider.download_many_intraday(
+                        group, group_start, end, timeframe, settings.research_batch_size
+                    )
+                    results.update(downloaded)
+                    failures.update(errors)
+        else:
+            results, failures = self.provider.download_many_intraday(
+                list(symbols), start, end, timeframe, settings.research_batch_size
+            )
         provider_seconds = monotonic() - provider_start
         bars = [
             bar for result in results.values() for bar in result.bars if bar.timestamp <= current
@@ -170,6 +209,17 @@ class IntradayResearchBackfill:
 
     def record_many_5m_availability(self, bars: Sequence[Any], persist_time: datetime) -> int:
         max_age = timedelta(minutes=get_settings().research_latency_max_observation_age_minutes)
+        # Historical backfill is not a latency observation. Restrict the lookup
+        # to the small recent window which can actually produce observations.
+        eligible = [
+            bar
+            for bar in bars
+            if timedelta(0) <= bar.received_at - (bar.timestamp + timedelta(minutes=5)) <= max_age
+        ]
+        if not eligible:
+            return 0
+        first = min(bar.timestamp for bar in eligible) + timedelta(minutes=5)
+        last = max(bar.timestamp for bar in eligible) + timedelta(minutes=5)
         with self.session_factory() as session:
             keys = {
                 (symbol, stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp)
@@ -177,12 +227,19 @@ class IntradayResearchBackfill:
                     select(
                         DataFreshnessObservationRow.symbol,
                         DataFreshnessObservationRow.bar_close_time,
-                    ).where(DataFreshnessObservationRow.timeframe == "5m")
-                ).all()
+                    ).where(
+                        DataFreshnessObservationRow.provider_id
+                        == self.provider.metadata.provider_id,
+                        DataFreshnessObservationRow.timeframe == "5m",
+                        DataFreshnessObservationRow.symbol.in_({bar.symbol for bar in eligible}),
+                        DataFreshnessObservationRow.bar_close_time >= first,
+                        DataFreshnessObservationRow.bar_close_time <= last,
+                    )
+                )
             }
         inserted = 0
         with self.session_factory.begin() as session:
-            for bar in bars:
+            for bar in eligible:
                 close_time = bar.timestamp + timedelta(minutes=5)
                 observation_age = bar.received_at - close_time
                 if (
@@ -211,6 +268,7 @@ class IntradayResearchBackfill:
                         },
                     )
                 )
+                keys.add((bar.symbol, close_time))
                 inserted += 1
         return inserted
 
@@ -251,11 +309,14 @@ class IntradayResearchBackfill:
 
 def latest_liquidity_symbols(session_factory: Any = SessionLocal, limit: int = 30) -> list[str]:
     """Rank from observed 15m traded value; no fabricated liquidity metadata."""
+    traded_value = func.sum(MarketBarRow.close * MarketBarRow.volume)
     with session_factory() as session:
-        rows = session.scalars(select(MarketBarRow).where(MarketBarRow.timeframe == "15m")).all()
-    totals: dict[str, float] = {}
-    for row in rows:
-        totals[row.symbol] = totals.get(row.symbol, 0.0) + float(row.close) * float(row.volume)
-    return [
-        symbol for symbol, _ in sorted(totals.items(), key=lambda item: (-item[1], item[0]))[:limit]
-    ]
+        return list(
+            session.scalars(
+                select(MarketBarRow.symbol)
+                .where(MarketBarRow.timeframe == "15m")
+                .group_by(MarketBarRow.symbol)
+                .order_by(traded_value.desc(), MarketBarRow.symbol)
+                .limit(limit)
+            )
+        )

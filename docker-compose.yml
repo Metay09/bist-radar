@@ -54,6 +54,10 @@ services:
   bist-radar-worker:
     build: .
     command: ["python", "-m", "app.worker"]
+    # Protect the host (including SSH and other workloads) from worker OOM.
+    mem_limit: 3g
+    memswap_limit: 4g
+    cpus: 1.5
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-bist_radar}:${POSTGRES_PASSWORD}@bist-radar-db:5432/${POSTGRES_DB:-bist_radar}
       TRADING_MODE: paper
@@ -62,6 +66,10 @@ services:
       ALLOW_ML_TO_CHANGE_RADAR: "false"
       AUTO_PROMOTION: "false"
       DATA_ENVIRONMENT: research
+      INTRADAY_PROVIDER_MAX_CONCURRENCY: "2"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
     depends_on:
       bist-radar-db: {condition: service_healthy}
       bist-radar-migrate: {condition: service_completed_successfully}

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 
 from app.adaptive.engine import AdaptiveConfig, evaluate_adaptive_setup
 from app.backtest.repository import jsonable
+from app.core.config import get_settings
 from app.database.base import (
     AdaptiveEventRow,
     AdaptivePlanVersionRow,
@@ -26,17 +27,28 @@ class AdaptiveDecisionService:
     def update(self, now: datetime | None = None, *, ttl: int = 8, holding: int = 16) -> int:
         current = now or datetime.now(UTC)
         mark_job("adaptive_lifecycle", True, {"phase": "STARTED"})
-        frames = IntradayResearchService(self.session_factory)._frames()
+        frames = IntradayResearchService(self.session_factory)._frames(current)
         config = AdaptiveConfig(entry_ttl_bars=ttl, max_holding_bars=holding)
         with self.session_factory() as session:
             signals = session.scalars(
-                select(MlFeatureSnapshotRow).order_by(MlFeatureSnapshotRow.signal_time)
+                select(MlFeatureSnapshotRow)
+                .where(
+                    MlFeatureSnapshotRow.signal_time
+                    >= current - timedelta(days=get_settings().intraday_frame_lookback_days)
+                )
+                .order_by(MlFeatureSnapshotRow.signal_time)
             ).all()
         updated = 0
         skipped_missing_plan = 0
         for signal in signals:
             plan = signal.features.get("trade_plan_snapshot")
             if not isinstance(plan, dict) or signal.symbol not in frames:
+                continue
+            # Missing signal-time data is not evidence of an entry or an exit.
+            stamp = signal.signal_time
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=UTC)
+            if stamp not in frames[signal.symbol].index:
                 continue
             setup_id = f"{config.policy_version}:{signal.signal_id}"
             with self.session_factory() as session:

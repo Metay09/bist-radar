@@ -83,3 +83,13 @@ def test_participation_cap_produces_deterministic_partial_fill_provenance() -> N
     assert trade.liquidity_constrained is True
     assert trade.rejected_quantity > 0
     assert order.execution_provenance["fill_reason"] == "NEXT_BAR_OPEN_PARTIAL"
+
+
+def test_actual_fill_above_target_is_rejected() -> None:
+    engine = PaperExecutionEngine(ExecutionConfig(max_entry_gap_percent=D("10")))
+    order = _order()
+    assert (
+        engine.enter(order, datetime(2026, 8, 24, 10, 15, tzinfo=UTC), D("105"), D("100000"), [])
+        is None
+    )
+    assert order.rejection_reason == "REJECTED_INVALID_FILL_LEVELS"

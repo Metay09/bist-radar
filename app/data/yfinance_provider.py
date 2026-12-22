@@ -85,6 +85,7 @@ class YFinanceResearchProvider:
         *,
         price_mode: str = "adjusted",
         attempts: int = 3,
+        max_concurrency: int = 1,
     ) -> None:
         if price_mode not in {"adjusted", "unadjusted"}:
             raise ValueError("PRICE_MODE must be adjusted or unadjusted")
@@ -94,6 +95,7 @@ class YFinanceResearchProvider:
         self.cache = cache
         self.price_mode = price_mode
         self.attempts = attempts
+        self.max_concurrency = max(1, min(max_concurrency, 2))
 
     @staticmethod
     def vendor_symbol(symbol: str) -> str:
@@ -133,7 +135,9 @@ class YFinanceResearchProvider:
                     auto_adjust=self.price_mode == "adjusted",
                     actions=True,
                     progress=False,
-                    threads=False,
+                    threads=self.max_concurrency
+                    if " " in vendor and self.max_concurrency > 1
+                    else False,
                     group_by="column",
                 )
             except Exception as exc:
@@ -161,8 +165,6 @@ class YFinanceResearchProvider:
         if isinstance(frame.columns, pd.MultiIndex):
             if vendor in frame.columns.get_level_values(-1):
                 frame = frame.xs(vendor, axis=1, level=-1)
-            elif len(set(frame.columns.get_level_values(-1))) == 1:
-                frame = frame.droplevel(-1, axis=1)
             else:
                 raise ResearchProviderError("unexpected MultiIndex layout")
         normalized = frame.rename(
@@ -230,6 +232,8 @@ class YFinanceResearchProvider:
             try:
                 vendors = " ".join(self.vendor_symbol(symbol) for symbol in batch)
                 raw = self._fetch(vendors, start, end, intervals[timeframe])
+                if len(batch) > 1 and not isinstance(raw.columns, pd.MultiIndex):
+                    raise ResearchProviderError("unexpected batch layout")
                 for symbol in batch:
                     try:
                         individual = self._flatten(raw, self.vendor_symbol(symbol))

@@ -48,7 +48,12 @@ class AutonomousResearchCycle:
             if selected:
                 from app.backtest.replay_models import Timeframe
 
-                result = self.backfill.run(selected, Timeframe.M5, now=current)
+                if isinstance(self.backfill, IntradayResearchBackfill):
+                    result = self.backfill.run(
+                        selected, Timeframe.M5, now=current, incremental=True
+                    )
+                else:
+                    result = self.backfill.run(selected, Timeframe.M5, now=current)
                 metrics["5m_bars_added"] = result.inserted_bars
                 metrics["5m_failures"] = len(result.failures)
                 checkpoints["5m_ingest"] = "PASS" if result.found_symbols else "DEGRADED"
