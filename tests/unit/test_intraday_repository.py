@@ -90,3 +90,24 @@ def test_empty_shadow_persistence_views(repository: IntradayRepository) -> None:
     assert repository.models() == []
     assert repository.predictions() == []
     assert repository.evaluations() == []
+
+
+def test_outcome_pages_keep_all_horizons_per_signal(repository: IntradayRepository) -> None:
+    start = datetime(2026, 1, 1, 10, tzinfo=UTC)
+    for index in range(3):
+        signal = snapshot(start + timedelta(hours=2 * index))
+        repository.save_signal(signal, 60, 5)
+        repository.save_outcomes(
+            signal.signal_id,
+            {
+                "15m": HorizonOutcome("15m", LabelStatus.LABEL_AVAILABLE, forward_return=0.01),
+                "30m": HorizonOutcome("30m", LabelStatus.LABEL_AVAILABLE, forward_return=0.02),
+            },
+        )
+    latest = repository.outcome_summaries(limit=1)
+    earlier = repository.outcome_summaries(limit=1, offset=1)
+    assert len(latest) == len(earlier) == 1
+    assert latest[0]["signal_id"] != earlier[0]["signal_id"]
+    assert latest[0]["forward_return_15m"] == 0.01
+    assert latest[0]["forward_return_30m"] == 0.02
+    assert latest[0]["timestamp"] > earlier[0]["timestamp"]

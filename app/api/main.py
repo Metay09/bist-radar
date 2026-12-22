@@ -512,8 +512,11 @@ def intraday_scan_symbol(symbol: str) -> dict[str, object]:
 
 
 @app.get("/signals/outcomes")
-def signal_outcomes() -> list[dict[str, object]]:
-    return intraday_repository.outcome_summaries()
+def signal_outcomes(limit: int = 200, offset: int = 0) -> list[dict[str, object]]:
+    """Page by whole signals, retaining every horizon for each returned signal."""
+    return intraday_repository.outcome_summaries(
+        limit=min(max(limit, 1), 500), offset=max(offset, 0)
+    )
 
 
 @app.get("/analytics/signal-accuracy")

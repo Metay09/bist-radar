@@ -34,7 +34,13 @@ class AdaptiveDecisionService:
                 select(MlFeatureSnapshotRow)
                 .where(
                     MlFeatureSnapshotRow.signal_time
-                    >= current - timedelta(days=get_settings().intraday_frame_lookback_days)
+                    >= current - timedelta(days=get_settings().intraday_frame_lookback_days),
+                    MlFeatureSnapshotRow.signal_id.not_in(
+                        select(AdaptiveSetupRow.signal_id).where(
+                            AdaptiveSetupRow.policy_version == config.policy_version,
+                            AdaptiveSetupRow.outcome.is_not(None),
+                        )
+                    ),
                 )
                 .order_by(MlFeatureSnapshotRow.signal_time)
             ).all()

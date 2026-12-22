@@ -94,12 +94,14 @@ class IntradayRepository:
             signal = session.get(MlFeatureSnapshotRow, signal_id)
             if signal is None:
                 raise ValueError("unknown signal")
-            for horizon, item in outcomes.items():
-                row = session.scalar(
-                    select(MlOutcomeRow).where(
-                        MlOutcomeRow.signal_id == signal_id, MlOutcomeRow.horizon == horizon
-                    )
+            existing = {
+                row.horizon: row
+                for row in session.scalars(
+                    select(MlOutcomeRow).where(MlOutcomeRow.signal_id == signal_id)
                 )
+            }
+            for horizon, item in outcomes.items():
+                row = existing.get(horizon)
                 payload = jsonable(asdict(item))
                 if row is None:
                     session.add(
@@ -110,7 +112,7 @@ class IntradayRepository:
                             outcome=payload,
                         )
                     )
-                else:
+                elif row.status != item.status.value or row.outcome != payload:
                     row.status, row.outcome = item.status.value, payload
             signal.lifecycle = lifecycle(outcomes)
 
@@ -154,7 +156,9 @@ class IntradayRepository:
                 setattr(row, field, audit[field])
             row.updated_at = now
 
-    def _outcome_rows(self, horizon: str | None = None) -> Iterator[dict[str, object]]:
+    def _outcome_rows(
+        self, horizon: str | None = None, *, limit: int | None = None, offset: int = 0
+    ) -> Iterator[dict[str, object]]:
         # One streaming SQL join instead of one query per outcome row.
         with self.session_factory() as session:
             query = select(
@@ -164,15 +168,40 @@ class IntradayRepository:
             )
             if horizon is not None:
                 query = query.where(MlOutcomeRow.horizon == horizon)
+            if limit is not None:
+                page = (
+                    select(MlFeatureSnapshotRow.signal_id)
+                    .where(
+                        select(MlOutcomeRow.id)
+                        .where(MlOutcomeRow.signal_id == MlFeatureSnapshotRow.signal_id)
+                        .exists()
+                    )
+                    .order_by(
+                        MlFeatureSnapshotRow.signal_time.desc(),
+                        MlFeatureSnapshotRow.signal_id,
+                    )
+                    .limit(limit)
+                    .offset(offset)
+                    .correlate(None)
+                )
+                query = query.where(MlOutcomeRow.signal_id.in_(page)).order_by(
+                    MlFeatureSnapshotRow.signal_time.desc(),
+                    MlFeatureSnapshotRow.signal_id,
+                    MlOutcomeRow.id,
+                )
+            else:
+                query = query.order_by(MlOutcomeRow.id)
             for signal_id, outcome, features in session.execute(
-                query.order_by(MlOutcomeRow.id).execution_options(yield_per=1000)
+                query.execution_options(yield_per=1000)
             ):
                 yield dict(features or {}) | dict(outcome) | {"signal_id": signal_id}
 
     def outcomes(self, horizon: str | None = None) -> list[dict[str, object]]:
         return list(self._outcome_rows(horizon))
 
-    def outcome_summaries(self) -> list[dict[str, object]]:
+    def outcome_summaries(
+        self, *, limit: int | None = None, offset: int = 0
+    ) -> list[dict[str, object]]:
         """Return one user-facing record per signal without collapsing pending horizons."""
         summaries: dict[str, dict[str, object]] = {}
         excluded = {
@@ -187,7 +216,7 @@ class IntradayRepository:
             "hit_plus_5_percent",
             "hit_stop_first",
         }
-        for row in self._outcome_rows():
+        for row in self._outcome_rows(limit=limit, offset=offset):
             signal_id = str(row["signal_id"])
             summary = summaries.setdefault(
                 signal_id, {key: value for key, value in row.items() if key not in excluded}
