@@ -1955,18 +1955,33 @@ function System() {
     string,
     { status?: string; metrics?: Record<string, unknown> }
   >;
-  const newData = sum.error ? "UNKNOWN" : sum.data?.freshness.state ?? "UNKNOWN";
+  const provider = subsystems.provider?.metrics;
+  const marketData = subsystems.market_data_freshness?.metrics;
+  const missing = typeof provider?.missing_symbols === "number" ? provider.missing_symbols : null;
+  const stale = typeof marketData?.stale_symbols === "number" ? marketData.stale_symbols : null;
+  const latency = typeof provider?.latency_p50_seconds === "number" ? provider.latency_p50_seconds : null;
+  const newData = sum.error || sys.error ? "UNKNOWN" : sum.data?.freshness.state ?? "UNKNOWN";
   const newDataText = {
-    MARKET_CLOSED: "Yeni veri beklenmiyor — piyasa kapalı.",
-    STALE: "Yeni veri gecikiyor.",
-    DELAYED: "Veri gecikmeli; güncel alım koşulu doğrulanamaz.",
-    FRESH: "Yeni veri akışı normal.",
+    MARKET_CLOSED: "Piyasa kapalı — son tamamlanmış veriler gösteriliyor.",
+    STALE: "Radar verisi eski; güncel koşul doğrulanamaz.",
+    DELAYED: "Radar verisi gecikmeli; güncel koşul doğrulanamaz.",
+    FRESH: "Veri alınıyor; anlık fiyat değildir.",
     UNKNOWN: "Veri durumu bilinmiyor.",
   }[newData];
+  const providerStatus = subsystems.provider?.status;
+  const providerText = providerStatus === "DEGRADED" && missing !== null && missing > 0
+    ? "Kısmi veri erişimi" : providerStatus;
+  const overall = String(sys.data?.overall_status ?? "UNKNOWN");
+  const overallText = overall === "DEGRADED" && providerStatus === "DEGRADED"
+    ? "Kısıtlı çalışıyor" : trLabel(overall);
+  const freshnessStatus = subsystems.market_data_freshness?.status;
+  const freshnessText = freshnessStatus === "HEALTHY" && stale !== null && stale > 0
+    ? "Bazı hisseler gecikmeli" : freshnessStatus === "HEALTHY"
+      ? "İzin verilen aralıkta" : freshnessStatus;
   return (
     <>
       <Header title="Sistem" subtitle="BIST Radar çalışma durumu" />
-      <div className="read-status"><span>Genel durum: {sys.error ? "Bilinmiyor" : trLabel(String(sys.data?.overall_status ?? "UNKNOWN"))}</span><button onClick={() => { sys.reload(); sum.reload(); universe.reload(); }}>Yenile</button></div>
+      <div className="read-status"><span>Genel durum: {sys.error ? "Bilinmiyor" : overallText}</span><button onClick={() => { sys.reload(); sum.reload(); universe.reload(); }}>Yenile</button></div>
       {(sys.error || sum.error || universe.error) && <State error="Sistem durumu tamamen doğrulanamadı." />}
       <section className="panel system-board">
         <Status
@@ -1979,7 +1994,7 @@ function System() {
         />
         <Status
           label="Veri Kaynağı"
-          value={String(subsystems.provider?.status || sum.data?.provider_health || "UNKNOWN")}
+          value={String(providerText || sum.data?.provider_health || "UNKNOWN")}
         />
         <Status
           label="Piyasa"
@@ -1991,7 +2006,7 @@ function System() {
         />
         <Status
           label="Veri Tazeliği"
-          value={String(subsystems.market_data_freshness?.status || "UNKNOWN")}
+          value={String(freshnessText || "UNKNOWN")}
         />
         <Status
           label="Araştırma Döngüsü"
@@ -2002,18 +2017,23 @@ function System() {
           value={String(subsystems.ml_shadow?.status || "UNKNOWN")}
         />
         <div className="status status-wide">
-          <span>Yeni piyasa verisi</span>
+          <span>Veri akışı</span>
           <b className="muted">{newDataText}</b>
         </div>
+        {missing !== null && missing > 0 && <p className="method-note">Yahoo Finance: {String(provider?.available_symbols ?? "—")} / {String(universe.data?.total_active_equities ?? provider?.requested_symbols ?? "—")} hisseye erişiliyor. {missing} hissede veri yok. Bu durum sistemin tamamen durduğu anlamına gelmez.</p>}
+        {stale !== null && stale > 0 && sum.data?.market_open && <p className="method-note">{stale} hissede veri yaşı kabul edilen sınırı aşıyor.</p>}
         <div className="time-status">
-          <span><small>Veri kaynağı ortanca gecikme</small><b>{subsystems.provider?.metrics?.latency_p50_seconds == null ? "—" : `${trNumber(Number(subsystems.provider.metrics.latency_p50_seconds) / 60, 1)} dk`}</b></span>
-          <span><small>Veri gecikmesi %95</small><b>{subsystems.provider?.metrics?.latency_p95_seconds == null ? "—" : `${trNumber(Number(subsystems.provider.metrics.latency_p95_seconds) / 60, 1)} dk`}</b></span>
+          <span><small>Son alınan 15 dk mumun başlangıcı</small><b>{trDate(marketData?.latest_completed_market_bar as string)}</b></span>
+          <span><small>Radar veri yaşı</small><b>{sum.data?.freshness.age_minutes == null ? "—" : `${trNumber(sum.data.freshness.age_minutes, 1)} dk`}</b></span>
+          <span><small>Veri erişim kapsamı</small><b>{provider?.coverage_percent == null ? "—" : `%${trNumber(Number(provider.coverage_percent))}`}</b></span>
+          <span><small>Veri kaynağı ortanca gecikme</small><b>{latency === null ? "—" : `${trNumber(latency / 60, 1)} dk`}</b></span>
+          <span><small>Gecikme (ölçümlerin %95’i bu sürenin altında)</small><b>{subsystems.provider?.metrics?.latency_p95_seconds == null ? "—" : `${trNumber(Number(subsystems.provider.metrics.latency_p95_seconds) / 60, 1)} dk`}</b></span>
           <span>
             <small>Son veri güncelleme</small>
             <b>{trDate(sum.data?.last_data_update)}</b>
           </span>
           <span>
-            <small>Son provider denemesi</small>
+            <small>Son veri alma denemesi</small>
             <b>{trDate(sum.data?.last_provider_attempt)}</b>
           </span>
           <span>
@@ -2021,7 +2041,7 @@ function System() {
             <b>{trDate(sum.data?.last_scan)}</b>
           </span>
           <span>
-            <small>Veri zamanı</small>
+            <small>Radar taramasında kullanılan mumun başlangıcı</small>
             <b>{trDate(sum.data?.data_timestamp)}</b>
           </span>
         </div>
