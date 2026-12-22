@@ -1,12 +1,12 @@
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from enum import StrEnum
 from uuid import uuid4
 
 from app.backtest.replay_models import ExecutedTrade, ExecutionOrder, ExecutionState
 from app.market.bist import TickDirection, round_to_tick
-from app.risk.engine import position_size
+from app.risk.engine import MIN_STOP_DISTANCE_PERCENT, position_size
 
 D = Decimal
 
@@ -28,6 +28,28 @@ class ExecutionConfig:
     reject_corporate_actions: bool = True
     max_participation_rate: Decimal = D("0.10")
     price_limit_percent: Decimal = D("10")
+    # Opt-in guard for forward paper execution; historical replays retain their
+    # explicitly configured execution policy.
+    min_net_risk_reward: Decimal | None = None
+
+
+def net_trade_levels(
+    fill: Decimal, stop: Decimal, target: Decimal, config: ExecutionConfig
+) -> tuple[Decimal, Decimal]:
+    """Estimated loss/reward per share, including exit slippage, ticks and fees.
+
+    Stop gaps/limit locks can still cause larger losses. Entry slippage is already
+    included in fill. Never treat estimated stop execution as a guarantee.
+    """
+    if not D("0") < stop < fill < target:
+        raise ValueError("invalid executable levels")
+    fee = config.commission_bps / D("10000")
+    slip = config.slippage_bps / D("10000")
+    stop_fill = round_to_tick(stop * (1 - slip), TickDirection.FLOOR)
+    target_fill = round_to_tick(target * (1 - slip), TickDirection.FLOOR)
+    loss = fill - stop_fill + (fill + stop_fill) * fee
+    reward = target_fill - fill - (fill + target_fill) * fee
+    return loss, reward
 
 
 def _locked_limit_state(
@@ -107,25 +129,70 @@ class PaperExecutionEngine:
             order.rejection_reason = "REJECTED_INVALID_FILL_LEVELS"
             order.execution_provenance["no_fill_reason"] = order.rejection_reason
             return None
-        if len(open_trades) >= self.config.max_open_positions:
+        if len(open_trades) >= self.config.max_open_positions or equity <= 0:
             order.transition(ExecutionState.REJECTED)
             order.rejection_reason = "REJECTED_PORTFOLIO_RISK"
             return None
         current_risk = sum(t.initial_risk for t in open_trades)
         budget = equity * self.config.max_total_open_risk_percent / 100
-        requested_quantity = position_size(
-            equity,
-            open_price,
-            order.stop,
-            self.config.risk_percent,
-            self.config.max_position_percent,
-        )
+        unit_risk = fill - order.stop
+        if unit_risk / fill * 100 < MIN_STOP_DISTANCE_PERCENT:
+            order.transition(ExecutionState.REJECTED)
+            order.rejection_reason = "REJECTED_STOP_DISTANCE"
+            return None
+        if self.config.min_net_risk_reward is not None:
+            try:
+                unit_risk, reward = net_trade_levels(fill, order.stop, order.target_2, self.config)
+                _, first_reward = net_trade_levels(fill, order.stop, order.target_1, self.config)
+            except ValueError:
+                order.transition(ExecutionState.REJECTED)
+                order.rejection_reason = "REJECTED_INVALID_FILL_LEVELS"
+                return None
+            net_rr = reward / unit_risk
+            order.execution_provenance.update(
+                {
+                    "net_rr_h2": net_rr,
+                    "net_reward_h1_per_share": first_reward,
+                    "estimated_loss_per_share": unit_risk,
+                    "min_net_rr_h2": self.config.min_net_risk_reward,
+                }
+            )
+            if net_rr < self.config.min_net_risk_reward or first_reward <= 0:
+                order.transition(ExecutionState.REJECTED)
+                order.rejection_reason = "REJECTED_NET_RISK_REWARD"
+                return None
+            requested_quantity = min(
+                (equity * self.config.risk_percent / 100 / unit_risk).to_integral_value(
+                    rounding=ROUND_DOWN
+                ),
+                (equity * self.config.max_position_percent / 100 / fill).to_integral_value(
+                    rounding=ROUND_DOWN
+                ),
+            )
+        else:
+            try:
+                requested_quantity = position_size(
+                    equity,
+                    open_price,
+                    order.stop,
+                    self.config.risk_percent,
+                    self.config.max_position_percent,
+                )
+            except ValueError:
+                order.transition(ExecutionState.REJECTED)
+                order.rejection_reason = "REJECTED_STOP_DISTANCE"
+                return None
         quantity = requested_quantity
         if volume is not None:
             quantity = min(
-                quantity, (volume * self.config.max_participation_rate).to_integral_value()
+                quantity,
+                (volume * self.config.max_participation_rate).to_integral_value(
+                    rounding=ROUND_DOWN
+                ),
             )
-        planned_risk = quantity * (open_price - order.stop)
+        planned_risk = quantity * (
+            unit_risk if self.config.min_net_risk_reward is not None else open_price - order.stop
+        )
         if quantity <= 0 or current_risk + planned_risk > budget:
             order.transition(ExecutionState.REJECTED)
             order.rejection_reason = "REJECTED_PORTFOLIO_RISK"
@@ -159,7 +226,7 @@ class PaperExecutionEngine:
             quantity,
             equity,
             "NEXT_BAR_OPEN",
-            initial_risk=quantity * (fill - order.stop),
+            initial_risk=quantity * unit_risk,
             slippage=(fill - open_price) * quantity,
             requested_quantity=requested_quantity,
             rejected_quantity=rejected_quantity,

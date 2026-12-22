@@ -93,3 +93,30 @@ def test_actual_fill_above_target_is_rejected() -> None:
         is None
     )
     assert order.rejection_reason == "REJECTED_INVALID_FILL_LEVELS"
+
+
+def test_forward_paper_rejects_deteriorated_net_reward_at_actual_fill() -> None:
+    engine = PaperExecutionEngine(ExecutionConfig(min_net_risk_reward=D("2")))
+    order = _order()
+    result = engine.enter(
+        order, datetime(2026, 8, 24, 10, 15, tzinfo=UTC), D("102"), D("100000"), []
+    )
+    assert result is None
+    assert order.rejection_reason == "REJECTED_NET_RISK_REWARD"
+
+
+def test_forward_paper_sizes_with_costs_at_executable_fill() -> None:
+    from app.paper.execution import net_trade_levels
+
+    config = ExecutionConfig(min_net_risk_reward=D("2"), max_position_percent=D("100"))
+    engine = PaperExecutionEngine(config)
+    order = _order()
+    trade = engine.enter(
+        order, datetime(2026, 8, 24, 10, 15, tzinfo=UTC), D("100"), D("100000"), []
+    )
+    assert trade is not None
+    loss, reward = net_trade_levels(trade.entry_price, order.stop, order.target_2, config)
+    assert reward / loss >= D("2")
+    assert trade.quantity * loss <= D("750")
+    assert (trade.quantity + 1) * loss > D("750")
+    assert trade.initial_risk == trade.quantity * loss

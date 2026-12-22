@@ -4,7 +4,7 @@ from decimal import Decimal
 from hashlib import sha256
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from app.backtest.replay_models import ExecutedTrade, ExecutionOrder, ExecutionState
@@ -17,7 +17,7 @@ from app.database.base import (
     SessionLocal,
 )
 from app.market.calendar import bist_calendar
-from app.paper.execution import ExecutionConfig, PaperExecutionEngine
+from app.paper.execution import ExecutionConfig, PaperExecutionEngine, net_trade_levels
 from app.risk.trade_plan_view import TRADE_PLAN_POLICY_VERSION
 
 log = logging.getLogger(__name__)
@@ -44,6 +44,7 @@ class RadarPaperBridge:
         self.execution = PaperExecutionEngine(
             ExecutionConfig(
                 max_entry_gap_percent=Decimal(str(settings.max_entry_gap_percent)),
+                min_net_risk_reward=Decimal(str(settings.min_risk_reward)),
                 max_open_positions=settings.max_open_positions,
                 max_total_open_risk_percent=Decimal(str(settings.max_total_open_risk_percent)),
                 max_position_percent=Decimal(str(settings.max_position_percent)),
@@ -174,6 +175,13 @@ class RadarPaperBridge:
                     .order_by(MarketBarRow.timestamp.desc())
                     .limit(1)
                 )
+                realized = session.scalar(
+                    select(func.sum(PaperTradeRow.net_return)).where(
+                        PaperTradeRow.portfolio_id == "paper-default",
+                        PaperTradeRow.strategy_id == "radar-intraday-v1",
+                        PaperTradeRow.exit_time.is_not(None),
+                    )
+                ) or Decimal("0")
                 open_rows = session.scalars(
                     select(PaperTradeRow).where(
                         PaperTradeRow.portfolio_id == "paper-default",
@@ -221,7 +229,7 @@ class RadarPaperBridge:
                 order,
                 bar.timestamp,
                 Decimal(str(bar.open)),
-                Decimal(str(self.settings.paper_default_account_equity)),
+                Decimal(str(self.settings.paper_default_account_equity)) + realized,
                 existing,
                 volume=Decimal(str(bar.volume)),
                 previous_close=Decimal(str(prior.close)) if prior else None,
@@ -373,8 +381,15 @@ class RadarPaperBridge:
                     row.active_symbol = None
                     row.exit_reason = "UNVERIFIABLE_HISTORY_GAP"
 
-    @staticmethod
-    def _domain_open(row: PaperTradeRow) -> ExecutedTrade:
+    def _domain_open(self, row: PaperTradeRow) -> ExecutedTrade:
+        # Existing positions keep their original levels, but reserve risk including
+        # estimated fees/slippage in the budget for new positions.
+        try:
+            unit_risk, _ = net_trade_levels(
+                row.entry_price, row.stop_price, row.target_2, self.execution.config
+            )
+        except ValueError:
+            unit_risk = max(Decimal("0"), row.entry_price - row.stop_price)
         return ExecutedTrade(
             "persisted",
             row.trade_id,
@@ -391,7 +406,7 @@ class RadarPaperBridge:
             row.position_size,
             Decimal("0"),
             "NEXT_BAR_OPEN",
-            initial_risk=row.position_size * (row.entry_price - row.stop_price),
+            initial_risk=row.position_size * unit_risk,
             slippage=row.slippage,
         )
 
